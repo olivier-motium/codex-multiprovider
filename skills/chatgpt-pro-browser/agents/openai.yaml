@@ -1,0 +1,8 @@
+interface:
+  display_name: "ChatGPT Pro Browser"
+  short_description: "Run durable GPT-5.6 Pro browser sessions"
+  default_prompt: "Use $chatgpt-pro-browser to run this task in GPT-5.6 Pro and preserve a resumable handoff artifact."
+  triggers:
+    - "/chatgpt-pro-browser"
+    - "$chatgpt-pro-browser"
+    - "chatgpt-pro-browser skill"

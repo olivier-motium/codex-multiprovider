@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+from contextlib import suppress
+from typing import Any
+
+from .capability import verified
+from .catalog import CLAUDE_MODELS, KIMI_MODEL, project_catalog
+from .config import Config
+from .paths import install_root, runtime_root
+from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
+from .providers import kimi
+from .providers.claude import PROVIDER as CLAUDE_PROVIDER
+from .providers.claude import ClaudeError, ClaudeRuntime, normalize_start
+from .security import SecurityError
+
+OPENAI_PROVIDER = "openai"
+VIRTUAL_MODELS = {KIMI_MODEL, *CLAUDE_MODELS}
+
+
+class MuxError(RuntimeError):
+    pass
+
+
+class Mux:
+    def __init__(self, config: Config, argv: list[str]) -> None:
+        if not config.real_codex:
+            raise MuxError("real Codex executable is not configured")
+        self.config = config
+        self.ledger = RequestLedger()
+        self.thread_providers: dict[str, str] = {}
+        self.baseline_model: str | None = None
+        self.baseline_effort: object = None
+        self.virtual_model: str | None = None
+        self.virtual_effort: str | None = None
+        self.protocol_verified = verified(config.real_codex)
+        overrides = _provider_overrides(config)
+        command = [config.real_codex, *overrides, *argv]
+        self.child = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+        )
+        if self.child.stdin is None or self.child.stdout is None:
+            raise MuxError("real Codex app-server did not expose stdio")
+        self.core = LockedWriter(self.child.stdin)
+        self.parent = LockedWriter(sys.stdout.buffer)
+        self.claude = self._claude_runtime()
+
+    def _claude_runtime(self) -> ClaudeRuntime | None:
+        if not self.config.claude_cli or not self.config.claude_config_dir:
+            return None
+        script = runtime_root() / "worker" / "claude_worker.mjs"
+        if not script.is_file():
+            return None
+        try:
+            return ClaudeRuntime(
+                claude_cli=self.config.claude_cli,
+                claude_config_dir=self.config.claude_config_dir,
+                worker_script=script,
+                parent=self.parent,
+                core=self.core,
+            )
+        except (OSError, ClaudeError):
+            return None
+
+    def _kimi_ready(self) -> bool:
+        helper = install_root() / "openrouter-auth"
+        return bool(
+            self.config.openrouter_credential_command
+            and helper.is_file()
+            and os.access(helper, os.X_OK)
+        )
+
+    def run(self) -> int:
+        child_reader = threading.Thread(target=self._child_loop, name="codex-core-reader")
+        child_reader.start()
+        try:
+            for raw in sys.stdin.buffer:
+                self._parent_frame(raw)
+        except BrokenPipeError:
+            pass
+        except ProtocolError:
+            print("codex-multiprovider: invalid client protocol frame", file=sys.stderr)
+        finally:
+            with suppress(OSError):
+                self.child.stdin.close()  # type: ignore[union-attr]
+        child_reader.join()
+        return self.child.wait()
+
+    def _parent_frame(self, raw: bytes) -> None:
+        message = decode_frame(raw)
+        if self.claude and self.claude.handle_ui_response(message):
+            return
+        method = message.get("method")
+        params = message.get("params")
+        request_id = message.get("id")
+        if not isinstance(method, str) or not isinstance(params, dict):
+            self.core.raw(raw)
+            return
+        thread_id = _thread_id(params)
+        provider = self._provider(thread_id)
+        if provider == CLAUDE_PROVIDER and self.claude is None and method == "turn/start":
+            self.parent.send(
+                _rpc_error(
+                    request_id,
+                    "Claude is unavailable until its CLI, profile, worker, and Node.js are ready.",
+                )
+            )
+            return
+        if self.claude and provider == CLAUDE_PROVIDER:
+            if method == "turn/start":
+                self.parent.send(
+                    self._local(lambda: self.claude.start_turn(request_id, params), request_id)
+                )
+                return
+            if method == "turn/interrupt":
+                self.parent.send(
+                    self._local(lambda: self.claude.interrupt(request_id, params), request_id)
+                )
+                return
+            if method in {"thread/fork", "spawnAgent", "agent/spawn"}:
+                self.parent.send(
+                    _rpc_error(
+                        request_id,
+                        "Claude task forking is unavailable in this alpha; "
+                        "no request was forwarded.",
+                    )
+                )
+                return
+        if provider == kimi.PROVIDER and method == "turn/start":
+            kimi.normalize_bound_turn(params)
+        if provider in {kimi.PROVIDER, CLAUDE_PROVIDER} and method == "thread/settings/update":
+            selected = kimi.selected_model(params)
+            expected = KIMI_MODEL if provider == kimi.PROVIDER else self._binding_model(thread_id)
+            if selected and selected != expected:
+                self.parent.send(
+                    _rpc_error(
+                        request_id,
+                        "A provider-bound task cannot switch providers; start a new task.",
+                    )
+                )
+                return
+        if method == "thread/start":
+            model = kimi.selected_model(params) or self.virtual_model
+            if model in VIRTUAL_MODELS and not self.protocol_verified:
+                self.parent.send(
+                    _rpc_error(
+                        request_id,
+                        "Virtual providers are disabled until doctor validates "
+                        "this exact Codex executable.",
+                    )
+                )
+                return
+            if model == KIMI_MODEL:
+                if not self._kimi_ready():
+                    self.parent.send(
+                        _rpc_error(
+                            request_id,
+                            "Kimi is unavailable until an OpenRouter credential "
+                            "command is configured.",
+                        )
+                    )
+                    return
+                params.setdefault("model", model)
+                kimi.normalize_start(params)
+                self.ledger.put(
+                    request_id,
+                    method,
+                    provider=kimi.PROVIDER,
+                    model=model,
+                    cwd=params.get("cwd"),
+                )
+            elif model in CLAUDE_MODELS:
+                if self.claude is None:
+                    self.parent.send(
+                        _rpc_error(
+                            request_id,
+                            "Claude is unavailable until its CLI, profile, worker, "
+                            "and Node.js are ready.",
+                        )
+                    )
+                    return
+                params.setdefault("model", model)
+                normalized = self._local(lambda: normalize_start(params), request_id)
+                if isinstance(normalized, dict):
+                    self.parent.send(normalized)
+                    return
+                self.ledger.put(
+                    request_id,
+                    method,
+                    provider=CLAUDE_PROVIDER,
+                    model=model,
+                    cwd=params.get("cwd"),
+                )
+            else:
+                self.ledger.put(request_id, method, provider=OPENAI_PROVIDER, model=model)
+        elif method in {
+            "thread/resume",
+            "thread/read",
+            "thread/list",
+            "thread/search",
+            "model/list",
+            "config/read",
+        }:
+            self.ledger.put(request_id, method)
+        elif method == "config/batchWrite":
+            local = self._virtual_config_write(message)
+            if local is not None:
+                self.parent.send(local)
+                return
+        self.core.send(message)
+
+    def _child_loop(self) -> None:
+        assert self.child.stdout is not None
+        try:
+            for raw in self.child.stdout:
+                self._child_frame(raw)
+        except BrokenPipeError:
+            return
+        except ProtocolError:
+            print("codex-multiprovider: invalid core protocol frame", file=sys.stderr)
+
+    def _child_frame(self, raw: bytes) -> None:
+        message = decode_frame(raw)
+        request_id = message.get("id")
+        if isinstance(request_id, str) and request_id.startswith("cmp-core:"):
+            if "error" in message:
+                print(
+                    "codex-multiprovider: signed-core history injection failed",
+                    file=sys.stderr,
+                )
+            return
+        try:
+            changed = self._child_message(message)
+        except (ClaudeError, SecurityError, OSError, ValueError):
+            print("codex-multiprovider: core response projection failed", file=sys.stderr)
+            if "id" in message:
+                self.parent.send(
+                    _rpc_error(
+                        request_id,
+                        "Provider state projection failed closed; restart after checking doctor.",
+                    )
+                )
+            return
+        if changed:
+            self.parent.send(message)
+        else:
+            self.parent.raw(raw)
+
+    def _child_message(self, message: dict[str, Any]) -> bool:
+        if "id" not in message:
+            self._record_notification_owner(message)
+            return False
+        pending = self.ledger.pop(message.get("id"))
+        if pending is None or "error" in message:
+            return False
+        result = message.get("result")
+        if pending.method == "model/list":
+            if not self.protocol_verified:
+                return False
+            models: list[str] = []
+            if self._kimi_ready():
+                models.append(KIMI_MODEL)
+            if self.claude is not None:
+                models.extend(CLAUDE_MODELS)
+            return project_catalog(result, tuple(models))
+        if pending.method == "config/read":
+            return self._project_config(result)
+        if pending.method == "config/batchWrite":
+            if isinstance(result, dict) and result.get("status") == "ok":
+                self.virtual_model = pending.metadata.get("virtual_model")
+                self.virtual_effort = pending.metadata.get("virtual_effort")
+            return False
+        if pending.method == "thread/start" and isinstance(result, dict):
+            thread = result.get("thread")
+            provider = pending.metadata.get("provider")
+            if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                self.thread_providers[thread["id"]] = provider
+                if provider == CLAUDE_PROVIDER and self.claude:
+                    cwd = pending.metadata.get("cwd")
+                    model = pending.metadata.get("model")
+                    if isinstance(cwd, str) and isinstance(model, str):
+                        try:
+                            self.claude.bind_core_thread(thread, model, cwd)
+                            return self.claude.project_core_thread(thread)
+                        except (ClaudeError, SecurityError, OSError, ValueError):
+                            self.thread_providers.pop(thread["id"], None)
+                            raise
+            return False
+        if pending.method in {"thread/read", "thread/resume"} and isinstance(result, dict):
+            return self._record_thread(result.get("thread"))
+        if pending.method == "thread/list" and isinstance(result, dict):
+            data = result.get("data")
+            if isinstance(data, list):
+                changed = False
+                for thread in data:
+                    changed = self._record_thread(thread) or changed
+                return changed
+        if pending.method == "thread/search" and isinstance(result, dict):
+            data = result.get("data")
+            if isinstance(data, list):
+                changed = False
+                for item in data:
+                    if isinstance(item, dict):
+                        changed = self._record_thread(item.get("thread")) or changed
+                return changed
+        return False
+
+    def _record_thread(self, thread: object) -> bool:
+        if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
+            return False
+        thread_id = thread["id"]
+        provider = thread.get("modelProvider")
+        model = thread.get("model")
+        if provider in {OPENAI_PROVIDER, kimi.PROVIDER, CLAUDE_PROVIDER}:
+            self.thread_providers[thread_id] = provider
+        elif model == KIMI_MODEL:
+            self.thread_providers[thread_id] = kimi.PROVIDER
+        elif model in CLAUDE_MODELS:
+            self.thread_providers[thread_id] = CLAUDE_PROVIDER
+        if self.claude and self.claude.is_thread(thread_id):
+            self.thread_providers[thread_id] = CLAUDE_PROVIDER
+            return self.claude.project_core_thread(thread)
+        return False
+
+    def _record_notification_owner(self, message: dict[str, Any]) -> None:
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return
+        thread = params.get("thread")
+        if isinstance(thread, dict):
+            self._record_thread(thread)
+
+    def _provider(self, thread_id: str | None) -> str | None:
+        if not thread_id:
+            return None
+        if self.claude and self.claude.is_thread(thread_id):
+            return CLAUDE_PROVIDER
+        return self.thread_providers.get(thread_id)
+
+    def _binding_model(self, thread_id: str | None) -> str | None:
+        if not thread_id or not self.claude:
+            return None
+        binding = self.claude.store.get(thread_id)
+        return binding.model if binding else None
+
+    def _project_config(self, result: object) -> bool:
+        if not isinstance(result, dict) or not isinstance(result.get("config"), dict):
+            return False
+        config = result["config"]
+        model = config.get("model")
+        if isinstance(model, str) and model not in VIRTUAL_MODELS:
+            self.baseline_model = model
+            self.baseline_effort = config.get("model_reasoning_effort")
+        if self.virtual_model not in VIRTUAL_MODELS:
+            return False
+        config["model"] = self.virtual_model
+        config["model_reasoning_effort"] = self.virtual_effort or (
+            "max" if self.virtual_model == KIMI_MODEL else "medium"
+        )
+        return True
+
+    def _virtual_config_write(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        params = message.get("params")
+        edits = params.get("edits") if isinstance(params, dict) else None
+        if not isinstance(edits, list):
+            return None
+        model_edit = next(
+            (edit for edit in edits if isinstance(edit, dict) and edit.get("keyPath") == "model"),
+            None,
+        )
+        if not isinstance(model_edit, dict) or model_edit.get("value") not in VIRTUAL_MODELS:
+            self.ledger.put(message.get("id"), "config/batchWrite", clear_virtual=True)
+            self.virtual_model = None
+            self.virtual_effort = None
+            return None
+        allowed = {"model", "model_reasoning_effort"}
+        if any(not isinstance(edit, dict) or edit.get("keyPath") not in allowed for edit in edits):
+            return _rpc_error(
+                message.get("id"),
+                "Virtual provider selection cannot be mixed with unrelated configuration edits.",
+            )
+        if params.get("filePath") is not None:
+            return _rpc_error(
+                message.get("id"),
+                "Virtual provider selection is runtime-only and was not persisted.",
+            )
+        if self.baseline_model is None:
+            return _rpc_error(
+                message.get("id"),
+                "Read the active Codex configuration before selecting a virtual provider.",
+            )
+        virtual_model = model_edit["value"]
+        effort_edit = next(
+            (
+                edit
+                for edit in edits
+                if isinstance(edit, dict) and edit.get("keyPath") == "model_reasoning_effort"
+            ),
+            None,
+        )
+        effort = effort_edit.get("value") if isinstance(effort_edit, dict) else None
+        model_edit["value"] = self.baseline_model
+        if isinstance(effort_edit, dict):
+            effort_edit["value"] = self.baseline_effort
+        params["reloadUserConfig"] = False
+        self.ledger.put(
+            message.get("id"),
+            "config/batchWrite",
+            virtual_model=virtual_model,
+            virtual_effort=effort,
+        )
+        return None
+
+    @staticmethod
+    def _local(call: Any, request_id: object) -> dict[str, Any]:
+        try:
+            return call()
+        except (ClaudeError, OSError, ValueError) as error:
+            return _rpc_error(request_id, str(error))
+
+def _provider_overrides(config: Config) -> list[str]:
+    return kimi.codex_overrides(config.openrouter_base_url, str(install_root() / "openrouter-auth"))
+
+
+def _thread_id(params: dict[str, Any]) -> str | None:
+    value = params.get("threadId")
+    if not isinstance(value, str):
+        value = params.get("parentThreadId")
+    return value if isinstance(value, str) else None
+
+
+def _rpc_error(request_id: object, message: str) -> dict[str, Any]:
+    return {"id": request_id, "error": {"code": -32602, "message": message}}
+
+
+def run_mux(argv: list[str]) -> int:
+    return Mux(Config.load(), argv).run()
+
+
+def should_proxy(argv: list[str]) -> bool:
+    return "app-server" in argv
+
+
+def passthrough(argv: list[str]) -> int:
+    config = Config.load()
+    if not config.real_codex:
+        raise MuxError("real Codex executable is not configured")
+    return subprocess.call([config.real_codex, *argv])
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return run_mux(arguments) if should_proxy(arguments) else passthrough(arguments)
+    except (MuxError, OSError, SecurityError) as error:
+        print(f"codex-multiprovider: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

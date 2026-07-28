@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject retired commit identity
+        shell: bash
+        run: |
+          if git log --all --format='%an%n%ae%n%cn%n%ce' \
+            | grep -Eiq '^(markov-kernel|olivier@markov\.bot)$'; then
+            echo "The retired markov-kernel commit identity is present in repository history." >&2
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: src/codex_multiprovider/worker/package-lock.json
+      - run: python -m pip install . pytest ruff build
+      - run: ruff check .
+      - run: python -m pytest
+      - run: node --check src/codex_multiprovider/worker/claude_worker.mjs
+      - if: matrix.python-version == '3.11'
+        run: python -m build
+      - if: matrix.python-version == '3.11'
+        working-directory: src/codex_multiprovider/worker
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - if: matrix.python-version == '3.11'
+        run: node tests/claude_worker_protocol.mjs
+      - if: matrix.python-version == '3.11'
+        working-directory: src/codex_multiprovider/worker
+        run: node --input-type=module -e "await import('@anthropic-ai/claude-agent-sdk')"

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+for identity in "$(git var GIT_AUTHOR_IDENT)" "$(git var GIT_COMMITTER_IDENT)"; do
+  case "$identity" in
+    *markov-kernel*|*olivier@markov.bot*)
+      echo "error: the retired markov-kernel commit identity is forbidden in this repository" >&2
+      exit 1
+      ;;
+  esac
+done

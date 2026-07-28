@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+
+from codex_multiprovider.providers import claude
+from codex_multiprovider.providers.claude import (
+    PROVIDER,
+    BindingStore,
+    ClaudeError,
+    ClaudeRuntime,
+    normalize_start,
+)
+from codex_multiprovider.providers.claude_policy import permission_contract
+
+
+class Capture:
+    def __init__(self) -> None:
+        self.values: list[dict[str, Any]] = []
+
+    def send(self, value: dict[str, Any]) -> None:
+        self.values.append(json.loads(json.dumps(value)))
+
+
+class FakeWorker:
+    instances: ClassVar[list[FakeWorker]] = []
+
+    def __init__(
+        self,
+        executable: str,
+        script: Path,
+        configuration: dict[str, Any],
+        on_event: Any,
+    ) -> None:
+        self.executable = executable
+        self.script = script
+        self.configuration = configuration
+        self.on_event = on_event
+        self.sent: list[dict[str, Any]] = []
+        self.interrupted = False
+        self.closed = False
+        self.instances.append(self)
+
+    def send(self, value: dict[str, Any]) -> None:
+        self.sent.append(value)
+
+    def interrupt(self) -> None:
+        self.interrupted = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _runtime(tmp_path: Path) -> tuple[ClaudeRuntime, Capture, Capture]:
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o700)
+    config_dir = tmp_path / "claude-config"
+    config_dir.mkdir()
+    worker = tmp_path / "worker.mjs"
+    worker.write_text("", encoding="utf-8")
+    parent = Capture()
+    core = Capture()
+    runtime = ClaudeRuntime(
+        claude_cli=str(cli),
+        claude_config_dir=str(config_dir),
+        worker_script=worker,
+        parent=parent,  # type: ignore[arg-type]
+        core=core,  # type: ignore[arg-type]
+        store=BindingStore(tmp_path / "runtime"),
+    )
+    return runtime, parent, core
+
+
+def test_binding_store_persists_only_routing_metadata(tmp_path: Path) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    store = BindingStore(tmp_path / "state")
+    binding = store.bind("thread-1", "claude-fable-5", str(cwd))
+    assert store.get("thread-1") == binding
+    assert store.set_session("thread-1", "session-1").session_id == "session-1"
+    persisted = store.path.read_text(encoding="utf-8")
+    assert "prompt" not in persisted
+    assert "completion" not in persisted
+    with pytest.raises(ClaudeError, match="cannot change"):
+        store.bind("thread-1", "claude-opus-5", str(cwd))
+
+
+def test_claude_start_normalization_is_provider_bound() -> None:
+    params = {
+        "collaborationMode": {"settings": {"model": "claude-opus-5", "reasoning_effort": "max"}}
+    }
+    assert normalize_start(params) == "claude-opus-5"
+    assert params["modelProvider"] == PROVIDER
+    assert params["historyMode"] == "legacy"
+    with pytest.raises(ClaudeError, match="unsupported Claude model"):
+        normalize_start({"model": "claude-private-legacy"})
+
+
+def test_runtime_projects_turn_tools_completion_and_core_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, parent, core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-fable-5", str(cwd))
+    response = runtime.start_turn(
+        9,
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic prompt"}],
+            "config": {"model_reasoning_effort": "max"},
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request",
+            "clientUserMessageId": "client-1",
+        },
+    )
+    assert response["id"] == 9
+    worker = FakeWorker.instances[-1]
+    assert worker.configuration["model"] == "claude-fable-5"
+    assert worker.configuration["effort"] == "max"
+    assert worker.configuration["resumeSessionId"] is None
+    assert worker.configuration["sandbox"]["enabled"] is True
+    assert worker.configuration["sandbox"]["filesystem"]["allowWrite"] == [str(cwd)]
+    assert parent.values[0]["method"] == "thread/status/changed"
+    assert parent.values[1]["method"] == "turn/started"
+
+    worker.on_event({"type": "init", "model": "claude-fable-5", "sessionId": "session-1"})
+    worker.on_event(
+        {
+            "type": "permission_request",
+            "toolName": "Read",
+            "toolUseID": "read-1",
+            "input": {"file_path": "README.md"},
+        }
+    )
+    assert worker.sent[-1] == {
+        "type": "permission_response",
+        "toolUseID": "read-1",
+        "behavior": "allow",
+    }
+    worker.on_event(
+        {
+            "type": "permission_request",
+            "toolName": "Write",
+            "toolUseID": "write-outside",
+            "input": {"file_path": str(tmp_path / "outside.txt"), "content": "synthetic"},
+        }
+    )
+    assert worker.sent[-1]["behavior"] == "deny"
+    assert "workspace-write sandbox" in worker.sent[-1]["message"]
+    worker.on_event(
+        {
+            "type": "permission_request",
+            "toolName": "Write",
+            "toolUseID": "write-inside",
+            "input": {"file_path": str(cwd / "inside.txt"), "content": "synthetic"},
+        }
+    )
+    file_approval = next(
+        value for value in parent.values if value.get("method") == "item/fileChange/requestApproval"
+    )
+    assert file_approval["params"]["startedAtMs"] > 0
+    assert str(cwd / "inside.txt") in file_approval["params"]["reason"]
+    assert runtime.handle_ui_response({"id": file_approval["id"], "result": {"decision": "accept"}})
+    worker.on_event(
+        {
+            "type": "permission_request",
+            "toolName": "Bash",
+            "toolUseID": "bash-1",
+            "input": {"command": "printf synthetic"},
+        }
+    )
+    approval = next(
+        value
+        for value in parent.values
+        if value.get("method") == "item/commandExecution/requestApproval"
+    )
+    assert approval["method"] == "item/commandExecution/requestApproval"
+    assert approval["params"]["startedAtMs"] > 0
+    assert approval["params"]["environmentId"] is None
+    assert runtime.handle_ui_response(
+        {"id": approval["id"], "result": {"decision": "acceptForSession"}}
+    )
+    assert worker.sent[-1]["behavior"] == "allow"
+    worker.on_event(
+        {
+            "type": "tool_result",
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "bash-1",
+                    "is_error": False,
+                    "content": "synthetic",
+                }
+            ],
+        }
+    )
+    worker.on_event({"type": "text_delta", "messageId": "message-1", "text": "done"})
+    worker.on_event(
+        {
+            "type": "assistant",
+            "messageId": "message-1",
+            "blocks": [{"type": "text", "text": "done"}],
+        }
+    )
+    worker.on_event({"type": "result", "failed": False, "result": "done"})
+
+    assert runtime.store.get("thread-1").session_id == "session-1"  # type: ignore[union-attr]
+    assert core.values[-1]["method"] == "thread/inject_items"
+    injected = core.values[-1]["params"]["items"]
+    assert injected[0]["role"] == "user"
+    assert injected[1]["content"][0]["text"] == "done"
+    completed = [value for value in parent.values if value.get("method") == "turn/completed"]
+    assert completed[-1]["params"]["turn"]["status"] == "completed"
+    assert "thread-1" not in runtime._active
+    assert "thread-1" not in runtime._turns
+    assert not runtime._approvals
+    assert worker.closed is True
+
+
+def test_runtime_rejects_model_identity_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, parent, core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-opus-5", str(cwd))
+    runtime.start_turn(
+        "start",
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic"}],
+            "sandbox": "read-only",
+            "approvalPolicy": "on-request",
+        },
+    )
+    FakeWorker.instances[-1].on_event(
+        {"type": "init", "model": "claude-sonnet-5", "sessionId": "session-1"}
+    )
+    errors = [value for value in parent.values if value.get("method") == "error"]
+    assert errors[-1]["params"]["willRetry"] is False
+    assert core.values == []
+    assert "thread-1" not in runtime._active
+
+
+def test_user_interrupt_completes_as_interrupted_not_provider_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, parent, _core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-fable-5", str(cwd))
+    runtime.start_turn(
+        "start",
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic"}],
+            "sandbox": "read-only",
+            "approvalPolicy": "on-request",
+        },
+    )
+    worker = FakeWorker.instances[-1]
+    assert runtime.interrupt("interrupt", {"threadId": "thread-1"})["result"] == {}
+    assert worker.interrupted is True
+    worker.on_event({"type": "result", "failed": True, "result": ""})
+    completed = [value for value in parent.values if value.get("method") == "turn/completed"]
+    assert completed[-1]["params"]["turn"]["status"] == "interrupted"
+    assert not [value for value in parent.values if value.get("method") == "error"]
+    assert worker.closed is True
+
+
+def test_worker_close_runs_outside_runtime_event_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, _parent, _core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-fable-5", str(cwd))
+    runtime.start_turn(
+        "start",
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic"}],
+            "sandbox": "read-only",
+            "approvalPolicy": "on-request",
+        },
+    )
+    worker = FakeWorker.instances[-1]
+    lock_was_available: list[bool] = []
+
+    def check_lock() -> None:
+        def acquire_from_other_thread() -> None:
+            acquired = runtime._lock.acquire(timeout=0.2)
+            lock_was_available.append(acquired)
+            if acquired:
+                runtime._lock.release()
+
+        probe = threading.Thread(target=acquire_from_other_thread)
+        probe.start()
+        probe.join()
+        worker.closed = True
+
+    monkeypatch.setattr(worker, "close", check_lock)
+    worker.on_event({"type": "result", "failed": False, "result": "done"})
+    assert lock_was_available == [True]
+    assert worker.closed is True
+
+
+def test_permission_contract_fails_closed_and_disables_unsandboxed_commands(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    read_only = permission_contract(
+        {"sandbox": "read-only", "approvalPolicy": "on-request"}, str(cwd)
+    )
+    assert read_only["mode"] == "readOnly"
+    assert read_only["sdk"]["failIfUnavailable"] is True
+    assert read_only["sdk"]["allowUnsandboxedCommands"] is False
+    assert read_only["sdk"]["filesystem"]["allowWrite"] == []
+    with pytest.raises(ClaudeError, match="no translatable"):
+        permission_contract({"approvalPolicy": "on-request"}, str(cwd))

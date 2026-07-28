@@ -1,0 +1,11 @@
+codex-multiprovider
+Copyright 2026 Olivier De Beuf
+
+This product includes interoperability code informed by the Apache-2.0
+OpenAI Codex protocol and uses the separately installed Anthropic Claude
+Agent SDK. OpenAI, Codex, Anthropic, Claude, Moonshot AI, Kimi, and
+OpenRouter are trademarks or product names of their respective owners.
+
+The `skills/heavy` prompt contract is adapted from the Motium AI Toolkit,
+Copyright (c) 2024 Motium AI, and remains available under the MIT License in
+LICENSE-MIT-MOTIUM-AI.

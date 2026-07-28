@@ -1,0 +1,741 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from ..catalog import CLAUDE_MODELS
+from ..paths import runtime_root
+from ..protocol import LockedWriter, decode_frame
+from ..security import SecurityError, atomic_json, ensure_private_directory, read_json
+from .claude_policy import ClaudeError, path_within, permission_contract, policy_path
+
+PROVIDER = "claude-code-local"
+EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+READ_ONLY_TOOLS = {"Read", "Glob", "Grep"}
+WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
+COMMAND_TOOLS = {"Bash"}
+ENABLED_TOOLS = sorted(READ_ONLY_TOOLS | WRITE_TOOLS | COMMAND_TOOLS)
+
+
+@dataclass(frozen=True)
+class Binding:
+    thread_id: str
+    model: str
+    cwd: str
+    session_id: str | None = None
+
+
+class BindingStore:
+    SCHEMA = 1
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = ensure_private_directory(root or runtime_root())
+        self.path = self.root / "claude-bindings.json"
+        self.lock_path = self.root / "claude-bindings.lock"
+
+    def _locked(self) -> BinaryIO:
+        handle = self.lock_path.open("a+b")
+        os.chmod(self.lock_path, 0o600)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return handle
+
+    def _read(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"schema": self.SCHEMA, "threads": {}}
+        value = read_json(self.path)
+        if value.get("schema") != self.SCHEMA or not isinstance(value.get("threads"), dict):
+            raise SecurityError("unsupported Claude binding schema")
+        return value
+
+    @staticmethod
+    def _binding(value: object) -> Binding | None:
+        if not isinstance(value, dict):
+            return None
+        thread_id = value.get("thread_id")
+        model = value.get("model")
+        cwd = value.get("cwd")
+        session_id = value.get("session_id")
+        if (
+            not isinstance(thread_id, str)
+            or model not in CLAUDE_MODELS
+            or not isinstance(cwd, str)
+            or (session_id is not None and not isinstance(session_id, str))
+        ):
+            return None
+        return Binding(thread_id, model, cwd, session_id)
+
+    def get(self, thread_id: str) -> Binding | None:
+        with self._locked():
+            return self._binding(self._read()["threads"].get(thread_id))
+
+    def all(self) -> dict[str, Binding]:
+        with self._locked():
+            values = self._read()["threads"]
+            return {
+                key: binding
+                for key, value in values.items()
+                if (binding := self._binding(value)) is not None
+            }
+
+    def bind(self, thread_id: str, model: str, cwd: str) -> Binding:
+        if model not in CLAUDE_MODELS:
+            raise ClaudeError("unsupported Claude model")
+        resolved_cwd = str(Path(cwd).expanduser().resolve(strict=True))
+        with self._locked():
+            state = self._read()
+            current = self._binding(state["threads"].get(thread_id))
+            if current and (current.model != model or current.cwd != resolved_cwd):
+                raise ClaudeError("Claude task binding cannot change model or working directory")
+            binding = current or Binding(thread_id, model, resolved_cwd)
+            state["threads"][thread_id] = binding.__dict__
+            atomic_json(self.path, state)
+            return binding
+
+    def set_session(self, thread_id: str, session_id: str) -> Binding:
+        if not session_id or len(session_id) > 256:
+            raise ClaudeError("Claude returned an invalid session id")
+        with self._locked():
+            state = self._read()
+            binding = self._binding(state["threads"].get(thread_id))
+            if binding is None:
+                raise ClaudeError("Claude task has no durable binding")
+            updated = Binding(binding.thread_id, binding.model, binding.cwd, session_id)
+            state["threads"][thread_id] = updated.__dict__
+            atomic_json(self.path, state)
+            return updated
+
+
+@dataclass
+class Turn:
+    thread_id: str
+    turn_id: str
+    model: str
+    effort: str
+    cwd: str
+    input: list[dict[str, Any]]
+    sandbox_mode: str
+    approval_policy: str
+    writable_roots: tuple[str, ...]
+    sdk_sandbox: dict[str, Any]
+    started_ms: int
+    session_id: str | None = None
+    items: list[dict[str, Any]] = field(default_factory=list)
+    tool_items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    text_items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    final_text: str = ""
+    terminal: bool = False
+    interrupted: bool = False
+
+    def object(self, status: str, error: dict[str, Any] | None = None) -> dict[str, Any]:
+        completed_ms = int(time.time() * 1000) if status != "inProgress" else None
+        return {
+            "id": self.turn_id,
+            "items": json.loads(json.dumps(self.items)),
+            "itemsView": "full",
+            "status": status,
+            "error": error,
+            "startedAt": self.started_ms // 1000,
+            "completedAt": completed_ms // 1000 if completed_ms else None,
+            "durationMs": completed_ms - self.started_ms if completed_ms else None,
+        }
+
+
+class Worker:
+    def __init__(
+        self,
+        executable: str,
+        script: Path,
+        configuration: dict[str, Any],
+        on_event: Callable[[dict[str, Any]], None],
+    ) -> None:
+        self.process = subprocess.Popen(
+            [executable, str(script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_worker_environment(),
+        )
+        if self.process.stdin is None or self.process.stdout is None:
+            raise ClaudeError("Claude worker did not expose stdio")
+        self.writer = LockedWriter(self.process.stdin)
+        self.on_event = on_event
+        self.writer.send(configuration)
+        self.reader = threading.Thread(target=self._read, name="claude-worker-reader", daemon=True)
+        self.reader.start()
+        if self.process.stderr is not None:
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(self.process.stderr,),
+                name="claude-worker-stderr",
+                daemon=True,
+            ).start()
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+        try:
+            for raw in self.process.stdout:
+                self.on_event(decode_frame(raw))
+        except Exception as error:
+            self.on_event({"type": "worker_error", "message": str(error)})
+        finally:
+            code = self.process.wait()
+            if code:
+                self.on_event(
+                    {"type": "worker_error", "message": f"Claude worker exited with {code}"}
+                )
+
+    def send(self, value: dict[str, Any]) -> None:
+        self.writer.send(value)
+
+    def interrupt(self) -> None:
+        try:
+            self.send({"type": "interrupt"})
+        except (BrokenPipeError, OSError):
+            return
+
+    def close(self) -> None:
+        if self.process.poll() is not None:
+            return
+        try:
+            assert self.process.stdin is not None
+            self.process.stdin.close()
+            self.process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=2)
+
+    @staticmethod
+    def _drain_stderr(stream: BinaryIO) -> None:
+        try:
+            while stream.read(65536):
+                pass
+        except OSError:
+            return
+
+
+@dataclass
+class PendingApproval:
+    tool_use_id: str
+    worker: Worker
+
+
+class ClaudeRuntime:
+    def __init__(
+        self,
+        *,
+        claude_cli: str,
+        claude_config_dir: str,
+        worker_script: Path,
+        parent: LockedWriter,
+        core: LockedWriter,
+        store: BindingStore | None = None,
+    ) -> None:
+        self.claude_cli = str(Path(claude_cli).expanduser().resolve(strict=True))
+        self.claude_config_dir = str(Path(claude_config_dir).expanduser().resolve(strict=True))
+        self.node = shutil.which("node")
+        if self.node is None:
+            raise ClaudeError("Node.js is required for Claude models")
+        self.worker_script = worker_script.resolve(strict=True)
+        self.parent = parent
+        self.core = core
+        self.store = store or BindingStore()
+        self._lock = threading.RLock()
+        self._turns: dict[str, list[Turn]] = {}
+        self._active: dict[str, tuple[Turn, Worker]] = {}
+        self._approvals: dict[str, PendingApproval] = {}
+        self._core_counter = 0
+
+    def is_thread(self, thread_id: object) -> bool:
+        return isinstance(thread_id, str) and self.store.get(thread_id) is not None
+
+    def bind_core_thread(self, thread: dict[str, Any], model: str, cwd: str) -> None:
+        thread_id = thread.get("id")
+        if not isinstance(thread_id, str):
+            raise ClaudeError("signed core returned a Claude task without an id")
+        self.store.bind(thread_id, model, cwd)
+
+    def project_core_thread(self, thread: object) -> bool:
+        if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
+            return False
+        binding = self.store.get(thread["id"])
+        if binding is None:
+            return False
+        changed = thread.get("modelProvider") != PROVIDER or thread.get("model") != binding.model
+        thread["modelProvider"] = PROVIDER
+        thread["model"] = binding.model
+        with self._lock:
+            turns = [turn for turn in self._turns.get(binding.thread_id, []) if not turn.terminal]
+            if turns:
+                existing = thread.get("turns")
+                projected = [turn.object("inProgress") for turn in turns]
+                thread["turns"] = [*(existing if isinstance(existing, list) else []), *projected]
+                changed = True
+        return changed
+
+    def start_turn(self, request_id: object, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = params.get("threadId")
+        if not isinstance(thread_id, str):
+            raise ClaudeError("Claude turn has no thread id")
+        binding = self.store.get(thread_id)
+        if binding is None:
+            raise ClaudeError("Claude turn has no durable task binding")
+        effort = _effort(params)
+        policy = permission_contract(params, binding.cwd)
+        input_value = params.get("input")
+        if not isinstance(input_value, list) or not input_value:
+            raise ClaudeError("Claude turn has no supported input")
+        with self._lock:
+            if thread_id in self._active:
+                raise ClaudeError("a Claude turn is already active for this task")
+            turn = Turn(
+                thread_id=thread_id,
+                turn_id=str(uuid.uuid4()),
+                model=binding.model,
+                effort=effort,
+                cwd=binding.cwd,
+                input=json.loads(json.dumps(input_value)),
+                sandbox_mode=policy["mode"],
+                approval_policy=policy["approval"],
+                writable_roots=tuple(policy["writable_roots"]),
+                sdk_sandbox=policy["sdk"],
+                started_ms=int(time.time() * 1000),
+                session_id=binding.session_id,
+            )
+            self._turns.setdefault(thread_id, []).append(turn)
+            configuration = {
+                "cliPath": self.claude_cli,
+                "claudeConfigDir": self.claude_config_dir,
+                "model": binding.model,
+                "effort": effort,
+                "cwd": binding.cwd,
+                "input": turn.input,
+                "tools": ENABLED_TOOLS,
+                "resumeSessionId": binding.session_id,
+                "sandbox": turn.sdk_sandbox,
+            }
+            event_gate = threading.Event()
+
+            def handle_event(event: dict[str, Any]) -> None:
+                event_gate.wait()
+                self._event(turn, event)
+
+            try:
+                worker = Worker(self.node, self.worker_script, configuration, handle_event)
+            except Exception:
+                self._turns[thread_id].remove(turn)
+                if not self._turns[thread_id]:
+                    self._turns.pop(thread_id)
+                raise
+            self._active[thread_id] = (turn, worker)
+        self._notify(
+            "thread/status/changed",
+            {"threadId": thread_id, "status": {"type": "active", "activeFlags": []}},
+        )
+        self._notify("turn/started", {"threadId": thread_id, "turn": turn.object("inProgress")})
+        user_item = {
+            "type": "userMessage",
+            "id": _stable_id(thread_id, turn.turn_id, "user"),
+            "content": turn.input,
+            "clientId": params.get("clientUserMessageId"),
+        }
+        with self._lock:
+            turn.items.append(user_item)
+        self._item("item/started", turn, user_item)
+        self._item("item/completed", turn, user_item)
+        event_gate.set()
+        return {"id": request_id, "result": {"turn": turn.object("inProgress")}}
+
+    def interrupt(self, request_id: object, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = params.get("threadId")
+        with self._lock:
+            active = self._active.get(thread_id) if isinstance(thread_id, str) else None
+            if active is not None:
+                active[0].interrupted = True
+        if active is not None:
+            active[1].interrupt()
+        return {"id": request_id, "result": {}}
+
+    def handle_ui_response(self, message: dict[str, Any]) -> bool:
+        request_id = message.get("id")
+        if not isinstance(request_id, str) or not request_id.startswith("cmp-ui:"):
+            return False
+        with self._lock:
+            pending = self._approvals.pop(request_id, None)
+        if pending is None:
+            return True
+        result = message.get("result")
+        decision = result.get("decision") if isinstance(result, dict) else None
+        allow = decision in {"accept", "acceptForSession"}
+        pending.worker.send(
+            {
+                "type": "permission_response",
+                "toolUseID": pending.tool_use_id,
+                "behavior": "allow" if allow else "deny",
+                "message": "" if allow else "User declined the Claude action.",
+                "decisionClassification": (
+                    "user_permanent" if decision == "acceptForSession" else "user_temporary"
+                ),
+            }
+        )
+        return True
+
+    def _event(self, turn: Turn, event: dict[str, Any]) -> None:
+        worker: Worker | None
+        with self._lock:
+            worker = self._locked_event(turn, event)
+        if worker is not None:
+            worker.close()
+
+    def _locked_event(self, turn: Turn, event: dict[str, Any]) -> Worker | None:
+        if turn.terminal:
+            return None
+        kind = event.get("type")
+        if kind == "init":
+            model = event.get("model")
+            session_id = event.get("sessionId")
+            if model != turn.model or not isinstance(session_id, str):
+                return self._fail(turn, "Claude initialized with an unexpected model or session")
+            turn.session_id = session_id
+            self.store.set_session(turn.thread_id, session_id)
+        elif kind == "text_delta":
+            delta = event.get("text")
+            if isinstance(delta, str) and delta:
+                source_id = event.get("messageId")
+                if not isinstance(source_id, str) or not source_id:
+                    source_id = "assistant-stream"
+                item = self._text_item(turn, source_id)
+                item["text"] += delta
+                self._notify(
+                    "item/agentMessage/delta",
+                    {
+                        "threadId": turn.thread_id,
+                        "turnId": turn.turn_id,
+                        "itemId": item["id"],
+                        "delta": delta,
+                    },
+                )
+        elif kind == "assistant":
+            text = "\n".join(
+                block.get("text", "")
+                for block in event.get("blocks", [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            if text:
+                source_id = event.get("messageId")
+                if not isinstance(source_id, str) or not source_id:
+                    source_id = "assistant-final"
+                item = self._text_item(turn, source_id)
+                if text != item["text"]:
+                    delta = text[len(item["text"]) :] if text.startswith(item["text"]) else text
+                    item["text"] = text
+                    if delta:
+                        self._notify(
+                            "item/agentMessage/delta",
+                            {
+                                "threadId": turn.thread_id,
+                                "turnId": turn.turn_id,
+                                "itemId": item["id"],
+                                "delta": delta,
+                            },
+                        )
+                turn.final_text = text
+        elif kind == "permission_request":
+            self._permission(turn, event)
+        elif kind == "tool_result":
+            self._tool_result(turn, event)
+        elif kind == "result":
+            if event.get("failed"):
+                if turn.interrupted:
+                    return self._finish_interrupted(turn)
+                else:
+                    return self._fail(turn, "Claude provider returned a failed result")
+            else:
+                result_text = event.get("result")
+                if isinstance(result_text, str) and result_text and not turn.final_text:
+                    turn.final_text = result_text
+                    self._text_item(turn, "assistant-result")["text"] = result_text
+                return self._complete(turn)
+        elif kind == "worker_error":
+            if turn.interrupted:
+                return self._finish_interrupted(turn)
+            else:
+                return self._fail(turn, str(event.get("message") or "Claude worker failed"))
+        return None
+
+    def _text_item(self, turn: Turn, source_id: str) -> dict[str, Any]:
+        if source_id not in turn.text_items:
+            item = {
+                "type": "agentMessage",
+                "id": _stable_id(turn.thread_id, turn.turn_id, source_id),
+                "text": "",
+            }
+            turn.text_items[source_id] = item
+            turn.items.append(item)
+            self._item("item/started", turn, item)
+        return turn.text_items[source_id]
+
+    def _permission(self, turn: Turn, event: dict[str, Any]) -> None:
+        tool_name = event.get("toolName")
+        tool_use_id = event.get("toolUseID")
+        input_value = event.get("input")
+        with self._lock:
+            active = self._active.get(turn.thread_id)
+        if (
+            active is None
+            or not isinstance(tool_name, str)
+            or not isinstance(tool_use_id, str)
+            or not isinstance(input_value, dict)
+        ):
+            return
+        worker = active[1]
+        policy_error = self._tool_policy_error(turn, tool_name, input_value)
+        if policy_error:
+            worker.send(
+                {
+                    "type": "permission_response",
+                    "toolUseID": tool_use_id,
+                    "behavior": "deny",
+                    "message": policy_error,
+                }
+            )
+            return
+        if tool_name in READ_ONLY_TOOLS:
+            worker.send(
+                {"type": "permission_response", "toolUseID": tool_use_id, "behavior": "allow"}
+            )
+            return
+        if turn.approval_policy == "never":
+            worker.send(
+                {"type": "permission_response", "toolUseID": tool_use_id, "behavior": "allow"}
+            )
+            return
+        item = {
+            "type": "dynamicToolCall",
+            "id": _stable_id(turn.thread_id, turn.turn_id, tool_use_id),
+            "tool": tool_name,
+            "arguments": input_value,
+            "status": "inProgress",
+        }
+        turn.items.append(item)
+        turn.tool_items[tool_use_id] = item
+        self._item("item/started", turn, item)
+        request_id = f"cmp-ui:{uuid.uuid4()}"
+        pending = PendingApproval(tool_use_id, worker)
+        with self._lock:
+            self._approvals[request_id] = pending
+        if tool_name in COMMAND_TOOLS:
+            method = "item/commandExecution/requestApproval"
+            params = {
+                "threadId": turn.thread_id,
+                "turnId": turn.turn_id,
+                "itemId": item["id"],
+                "approvalId": request_id,
+                "startedAtMs": int(time.time() * 1000),
+                "environmentId": None,
+                "command": str(input_value.get("command", "")),
+                "cwd": turn.cwd,
+                "reason": "Claude Code requests command execution",
+                "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"],
+            }
+        elif tool_name in WRITE_TOOLS:
+            method = "item/fileChange/requestApproval"
+            target = input_value.get("file_path", input_value.get("filePath", "unknown path"))
+            params = {
+                "threadId": turn.thread_id,
+                "turnId": turn.turn_id,
+                "itemId": item["id"],
+                "startedAtMs": int(time.time() * 1000),
+                "reason": f"Claude Code requests {tool_name} for {target}",
+                "grantRoot": None,
+            }
+        self.parent.send({"id": request_id, "method": method, "params": params})
+
+    @staticmethod
+    def _tool_policy_error(turn: Turn, tool_name: str, input_value: dict[str, Any]) -> str | None:
+        if tool_name not in ENABLED_TOOLS:
+            return "Tool is not enabled by the Codex bridge."
+        if tool_name not in WRITE_TOOLS:
+            return None
+        if turn.sandbox_mode == "readOnly":
+            return "The Codex read-only sandbox denies file changes."
+        raw_path = input_value.get("file_path", input_value.get("filePath"))
+        if not isinstance(raw_path, str) or not raw_path:
+            return "Claude file change has no stable path."
+        target = policy_path(raw_path, turn.cwd)
+        if turn.sandbox_mode == "workspaceWrite" and not any(
+            path_within(target, Path(root)) for root in turn.writable_roots
+        ):
+            return "The Codex workspace-write sandbox denies this file path."
+        return None
+
+    def _tool_result(self, turn: Turn, event: dict[str, Any]) -> None:
+        blocks = event.get("blocks")
+        if not isinstance(blocks, list):
+            return
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            tool_use_id = block.get("tool_use_id")
+            item = turn.tool_items.get(tool_use_id) if isinstance(tool_use_id, str) else None
+            if item is None or item.get("status") != "inProgress":
+                continue
+            item["status"] = "failed" if block.get("is_error") is True else "completed"
+            item["output"] = block.get("content", "")
+            self._item("item/completed", turn, item)
+
+    def _complete(self, turn: Turn) -> Worker | None:
+        for item in turn.text_items.values():
+            self._item("item/completed", turn, item)
+        turn.terminal = True
+        self._notify(
+            "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "idle"}}
+        )
+        self._notify(
+            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("completed")}
+        )
+        self._inject(turn)
+        return self._retire(turn)
+
+    def _fail(self, turn: Turn, message: str) -> Worker | None:
+        if turn.terminal:
+            return None
+        turn.terminal = True
+        error = {"message": message[:4096], "additionalDetails": None, "codexErrorInfo": "other"}
+        self._notify(
+            "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "systemError"}}
+        )
+        self._notify(
+            "error",
+            {
+                "threadId": turn.thread_id,
+                "turnId": turn.turn_id,
+                "willRetry": False,
+                "error": error,
+            },
+        )
+        self._notify(
+            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("failed", error)}
+        )
+        return self._retire(turn)
+
+    def _finish_interrupted(self, turn: Turn) -> Worker | None:
+        if turn.terminal:
+            return None
+        turn.terminal = True
+        self._notify(
+            "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "idle"}}
+        )
+        self._notify(
+            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("interrupted")}
+        )
+        return self._retire(turn)
+
+    def _retire(self, turn: Turn) -> Worker | None:
+        with self._lock:
+            active = self._active.pop(turn.thread_id, None)
+            if active is None:
+                return None
+            stale = [
+                request_id
+                for request_id, pending in self._approvals.items()
+                if pending.worker is active[1]
+            ]
+            for request_id in stale:
+                self._approvals.pop(request_id, None)
+            turns = self._turns.get(turn.thread_id, [])
+            if turn in turns:
+                turns.remove(turn)
+            if not turns:
+                self._turns.pop(turn.thread_id, None)
+        return active[1]
+
+    def _inject(self, turn: Turn) -> None:
+        self._core_counter += 1
+        marker = f"cmp:{turn.turn_id}"
+        items = [
+            {
+                "id": _stable_id(marker, "user"),
+                "type": "message",
+                "role": "user",
+                "content": turn.input,
+            },
+            {
+                "id": _stable_id(marker, "assistant"),
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": turn.final_text}],
+            },
+        ]
+        self.core.send(
+            {
+                "id": f"cmp-core:{self._core_counter}:{turn.turn_id}",
+                "method": "thread/inject_items",
+                "params": {"threadId": turn.thread_id, "items": items},
+            }
+        )
+
+    def _notify(self, method: str, params: dict[str, Any]) -> None:
+        self.parent.send({"method": method, "params": params})
+
+    def _item(self, method: str, turn: Turn, item: dict[str, Any]) -> None:
+        suffix = "startedAtMs" if method == "item/started" else "completedAtMs"
+        self._notify(
+            method,
+            {
+                "threadId": turn.thread_id,
+                "turnId": turn.turn_id,
+                "item": item,
+                suffix: int(time.time() * 1000),
+            },
+        )
+
+
+def _effort(params: dict[str, Any]) -> str:
+    config = params.get("config")
+    value = config.get("model_reasoning_effort") if isinstance(config, dict) else None
+    if value is None:
+        collaboration = params.get("collaborationMode")
+        settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
+        value = settings.get("reasoning_effort") if isinstance(settings, dict) else None
+    effort = value if isinstance(value, str) else "medium"
+    if effort not in EFFORTS:
+        raise ClaudeError(f"unsupported Claude effort: {effort}")
+    return effort
+
+
+def _stable_id(*values: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, ":".join(values)))
+
+
+def _worker_environment() -> dict[str, str]:
+    allowed = {"HOME", "PATH", "SHELL", "TMPDIR", "USER", "LOGNAME", "LANG"}
+    return {name: value for name, value in os.environ.items() if name in allowed}
+
+
+def normalize_start(params: dict[str, Any]) -> str:
+    model = params.get("model")
+    if not isinstance(model, str):
+        collaboration = params.get("collaborationMode")
+        settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
+        model = settings.get("model") if isinstance(settings, dict) else None
+    if model not in CLAUDE_MODELS:
+        raise ClaudeError("unsupported Claude model")
+    _effort(params)
+    params["modelProvider"] = PROVIDER
+    params["historyMode"] = "legacy"
+    return model

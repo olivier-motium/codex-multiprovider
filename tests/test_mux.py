@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from codex_multiprovider.catalog import CLAUDE_MODELS, KIMI_MODEL
+from codex_multiprovider.config import Config
+from codex_multiprovider.mux import Mux
+from codex_multiprovider.protocol import RequestLedger, encode_frame
+from codex_multiprovider.security import SecurityError
+
+
+class Capture:
+    def __init__(self) -> None:
+        self.values: list[dict[str, Any]] = []
+        self.raw_values: list[bytes] = []
+
+    def send(self, value: dict[str, Any]) -> None:
+        self.values.append(json.loads(json.dumps(value)))
+
+    def raw(self, value: bytes) -> None:
+        self.raw_values.append(value)
+
+
+class ProjectingClaude:
+    def __init__(self) -> None:
+        self.projected: list[str] = []
+
+    def is_thread(self, thread_id: object) -> bool:
+        return isinstance(thread_id, str) and thread_id.startswith("claude-")
+
+    def handle_ui_response(self, _message: dict[str, Any]) -> bool:
+        return False
+
+    def bind_core_thread(self, _thread: dict[str, Any], _model: str, _cwd: str) -> None:
+        return None
+
+    def project_core_thread(self, thread: dict[str, Any]) -> bool:
+        self.projected.append(thread["id"])
+        thread["modelProvider"] = "claude-code-local"
+        return True
+
+
+class BrokenProjectingClaude(ProjectingClaude):
+    def project_core_thread(self, thread: dict[str, Any]) -> bool:
+        raise SecurityError(f"synthetic projection failure for {thread['id']}")
+
+
+def _mux(*, verified: bool = True, credential: str | None = "credential-command") -> Mux:
+    mux = Mux.__new__(Mux)
+    mux.config = Config(real_codex="/bin/true", openrouter_credential_command=credential)
+    mux.ledger = RequestLedger()
+    mux.thread_providers = {}
+    mux.baseline_model = "gpt-stock"
+    mux.baseline_effort = "high"
+    mux.virtual_model = None
+    mux.virtual_effort = None
+    mux.protocol_verified = verified
+    mux.parent = Capture()
+    mux.core = Capture()
+    mux.claude = ProjectingClaude()
+    mux._kimi_ready = lambda: credential is not None
+    return mux
+
+
+def test_thread_list_and_search_process_every_restored_thread() -> None:
+    mux = _mux()
+    mux.ledger.put("list", "thread/list")
+    message = {
+        "id": "list",
+        "result": {"data": [{"id": "claude-one"}, {"id": "claude-two"}]},
+    }
+    assert mux._child_message(message) is True
+    assert mux.claude.projected == ["claude-one", "claude-two"]
+    mux.ledger.put("search", "thread/search")
+    search = {
+        "id": "search",
+        "result": {"data": [{"thread": {"id": "claude-three"}}, {"thread": {"id": "claude-four"}}]},
+    }
+    assert mux._child_message(search) is True
+    assert mux.claude.projected[-2:] == ["claude-three", "claude-four"]
+
+
+def test_catalog_projection_is_gated_by_exact_executable_receipt() -> None:
+    mux = _mux(verified=True)
+    mux.ledger.put("models", "model/list")
+    response = {"id": "models", "result": {"data": []}}
+    assert mux._child_message(response) is True
+    models = {item["model"] for item in response["result"]["data"]}
+    assert models == {KIMI_MODEL, *CLAUDE_MODELS}
+    blocked = _mux(verified=False)
+    blocked.ledger.put("models", "model/list")
+    untouched = {"id": "models", "result": {"data": []}}
+    assert blocked._child_message(untouched) is False
+    assert untouched["result"]["data"] == []
+
+
+def test_catalog_projects_no_virtual_rows_when_no_provider_is_ready() -> None:
+    mux = _mux(credential=None)
+    mux.claude = None
+    mux.ledger.put("models", "model/list")
+    response = {"id": "models", "result": {"data": []}}
+    assert mux._child_message(response) is False
+    assert response["result"]["data"] == []
+
+
+def test_core_projection_failure_is_reported_without_stopping_forwarding(
+    capsys: Any,
+) -> None:
+    mux = _mux()
+    mux.claude = BrokenProjectingClaude()
+    mux.ledger.put("list", "thread/list")
+    mux._child_frame(
+        encode_frame({"id": "list", "result": {"data": [{"id": "claude-one"}]}})
+    )
+    error = mux.parent.values[-1]
+    assert error["id"] == "list"
+    assert "failed closed" in error["error"]["message"]
+    assert mux.parent.raw_values == []
+    assert "core response projection failed" in capsys.readouterr().err
+
+
+def test_thread_start_projection_failure_rolls_back_provider_ownership() -> None:
+    mux = _mux()
+    mux.claude = BrokenProjectingClaude()
+    mux.ledger.put(
+        "start",
+        "thread/start",
+        provider="claude-code-local",
+        model="claude-sonnet-5",
+        cwd="/tmp",
+    )
+    message = {"id": "start", "result": {"thread": {"id": "claude-new"}}}
+    with pytest.raises(SecurityError, match="synthetic projection failure"):
+        mux._child_message(message)
+    assert "claude-new" not in mux.thread_providers
+
+
+def test_virtual_config_is_runtime_only_and_preserves_stock_config() -> None:
+    mux = _mux()
+    message = {
+        "id": "write",
+        "method": "config/batchWrite",
+        "params": {
+            "edits": [
+                {"keyPath": "model", "value": KIMI_MODEL},
+                {"keyPath": "model_reasoning_effort", "value": "max"},
+            ]
+        },
+    }
+    assert mux._virtual_config_write(message) is None
+    assert message["params"]["edits"] == [
+        {"keyPath": "model", "value": "gpt-stock"},
+        {"keyPath": "model_reasoning_effort", "value": "high"},
+    ]
+    response = {"id": "write", "result": {"status": "ok"}}
+    assert mux._child_message(response) is False
+    assert mux.virtual_model == KIMI_MODEL
+    assert mux.virtual_effort == "max"
+
+
+def test_virtual_provider_fails_closed_without_protocol_receipt() -> None:
+    mux = _mux(verified=False)
+    mux._parent_frame(
+        encode_frame({"id": "start", "method": "thread/start", "params": {"model": KIMI_MODEL}})
+    )
+    assert mux.core.values == []
+    assert "doctor validates" in mux.parent.values[-1]["error"]["message"]
+
+
+def test_kimi_fails_closed_without_credential_command() -> None:
+    mux = _mux(verified=True, credential=None)
+    mux._parent_frame(
+        encode_frame({"id": "start", "method": "thread/start", "params": {"model": KIMI_MODEL}})
+    )
+    assert mux.core.values == []
+    assert "credential command" in mux.parent.values[-1]["error"]["message"]
+
+
+def test_bound_claude_turn_fails_cleanly_when_runtime_is_unavailable() -> None:
+    mux = _mux()
+    mux.claude = None
+    mux.thread_providers["claude-bound"] = "claude-code-local"
+    mux._parent_frame(
+        encode_frame(
+            {
+                "id": "turn",
+                "method": "turn/start",
+                "params": {"threadId": "claude-bound", "input": [{"type": "text", "text": "x"}]},
+            }
+        )
+    )
+    assert mux.core.values == []
+    assert "Claude is unavailable" in mux.parent.values[-1]["error"]["message"]

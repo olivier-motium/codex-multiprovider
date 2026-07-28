@@ -1,0 +1,9 @@
+interface:
+  display_name: "Heavy"
+  short_description: "Parallel evidence lanes with root-owned synthesis"
+  default_prompt: "Use $heavy for this explicitly requested parallel investigation and synthesize only evidence that changes the answer."
+  triggers:
+    - "/heavy"
+    - "$heavy"
+policy:
+  allow_implicit_invocation: false
