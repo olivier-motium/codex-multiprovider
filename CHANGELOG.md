@@ -7,6 +7,7 @@ All notable changes are documented here. The project follows Semantic Versioning
 - Add signed-core-preserving Kimi K3 routing through OpenRouter.
 - Add local Claude Sonnet 5, Opus 5, and Fable 5 task routing through Claude Code.
 - Add an exact Fable 5 Max, read-only, nonpersistent adviser.
+- Add an isolated Luna Max implementation worker and make its bundled skill the default subagent route for bounded non-trivial coding slices.
 - Add an explicitly invoked Heavy skill for bounded parallel evidence lanes and root-owned synthesis.
 - Add opt-in exact-exhaustion account continuity with one-shot banked-reset handling, verified account handoff, restoration, and explicit desktop restart.
 - Add a Computer Use based ChatGPT Pro browser skill with private compare-and-swap handoff artifacts.
