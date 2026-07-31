@@ -13,6 +13,7 @@ from .adviser.fable import FableError
 from .adviser.fable import run as run_fable
 from .config import Config
 from .lifecycle.macos import LifecycleError, acceptance, doctor, install, uninstall
+from .luna_worker import run as run_luna_worker
 from .security import SecurityError
 
 
@@ -44,6 +45,12 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--prompt")
     source.add_argument("--prompt-file", type=Path)
     fable.add_argument("--cwd", type=Path, default=Path.cwd())
+
+    worker = commands.add_parser("worker")
+    worker_commands = worker.add_subparsers(dest="worker_command", required=True)
+    luna = worker_commands.add_parser("luna")
+    luna.add_argument("--cwd", type=Path, required=True)
+    luna.add_argument("--prompt-file", type=Path)
 
     accounts = commands.add_parser("accounts")
     account_commands = accounts.add_subparsers(dest="accounts_command", required=True)
@@ -94,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"error: {error}", file=sys.stderr)
         return 2
+    if args.command == "worker":
+        return result
     if result is not None:
         emit(result, as_json=args.json)
     return 0
@@ -128,6 +137,8 @@ def dispatch(args: argparse.Namespace) -> Any:
             claude_config_dir=config.claude_config_dir,
             cwd=args.cwd.resolve(strict=True),
         ).public()
+    if args.command == "worker" and args.worker_command == "luna":
+        return run_luna_worker(cwd=args.cwd, prompt_file=args.prompt_file)
     if args.command == "accounts":
         return account_dispatch(args)
     raise ValueError("unknown command")
