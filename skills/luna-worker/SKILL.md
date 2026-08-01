@@ -43,6 +43,8 @@ replace this command with raw `codex exec`: the launcher pins `gpt-5.6-luna`, ma
 effort, workspace-write sandboxing, no approvals, ephemeral execution, the
 configured real Codex executable, and the isolated authentication-safe home.
 
+The launcher has no wall-clock timeout. While the child remains pending, a daemon liveness thread waits 30 seconds before each emission of exactly `codex-multiprovider: Luna worker active; no completion claimed.` to stderr. The line is fixed and content-free, makes no completion claim, and does not mask a genuine signal or nonzero exit.
+
 ## Integrate
 
 After Luna returns, inspect repository status, every changed file, the exact diff, and the requested proof. Preserve useful partial work after a nonzero exit, but do not interpret process completion as implementation success. Sol decides what to fix, keep, or discard and reports only observed evidence.

@@ -96,7 +96,7 @@ inspect the diff and proof before claiming success.
 
 Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
 
-Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits. An uncatchable `SIGKILL` can leave a user-only OS temporary directory until OS cleanup. This launcher does not claim protection against same-user malware.
+Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits. An uncatchable `SIGKILL` can leave a user-only OS temporary directory until OS cleanup. This launcher does not claim protection against same-user malware. It has no wall-clock timeout; while a child remains pending, a daemon liveness thread waits 30 seconds before each emission of exactly `codex-multiprovider: Luna worker active; no completion claimed.` to stderr. The line is fixed and content-free, makes no completion claim, and does not mask a genuine signal or nonzero exit.
 
 ## Codex skills
 

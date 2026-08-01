@@ -261,6 +261,59 @@ def test_normal_and_nonzero_exit_cleanup(
     assert not Path(_record(trace)["home"]).exists()
 
 
+def test_liveness_emitter_is_fixed_safe_and_stops_after_wait_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class WaitSequence:
+        def __init__(self) -> None:
+            self.results = iter([False, True])
+            self.timeouts: list[float] = []
+
+        def wait(self, timeout: float) -> bool:
+            self.timeouts.append(timeout)
+            return next(self.results)
+
+    stop_event = WaitSequence()
+    stderr = io.StringIO()
+    monkeypatch.setattr(luna_worker.sys, "stderr", stderr)
+
+    luna_worker._emit_liveness(stop_event)  # type: ignore[arg-type]
+
+    assert stop_event.timeouts == [luna_worker._LIVENESS_INTERVAL_SECONDS] * 2
+    assert stderr.getvalue() == (
+        "codex-multiprovider: Luna worker active; no completion claimed.\n"
+    )
+    assert "prompt-only-marker" not in stderr.getvalue()
+    assert "/private/worker" not in stderr.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [("write", BrokenPipeError("closed")), ("flush", ValueError("closed"))],
+)
+def test_liveness_emitter_ignores_stderr_failure(
+    monkeypatch: pytest.MonkeyPatch, operation: str, error: Exception
+) -> None:
+    class WaitOnce:
+        def wait(self, timeout: float) -> bool:
+            return False
+
+    class FailingStderr:
+        def write(self, line: str) -> int:
+            if operation == "write":
+                raise error
+            return len(line)
+
+        def flush(self) -> None:
+            if operation == "flush":
+                raise error
+            raise AssertionError("flush should not run after write failure")
+
+    monkeypatch.setattr(luna_worker.sys, "stderr", FailingStderr())
+
+    luna_worker._emit_liveness(WaitOnce())  # type: ignore[arg-type]
+
+
 def test_signal_exit_is_shell_normalized_and_capped() -> None:
     assert luna_worker._shell_returncode(-signal.SIGTERM) == 128 + signal.SIGTERM
     assert luna_worker._shell_returncode(-200) == 255

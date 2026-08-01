@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from .config import Config
@@ -14,6 +15,17 @@ LUNA_DEVELOPER_INSTRUCTIONS = (
     'execute directly; do not delegate or re-run parent orientation; stay within the supplied '
     'scope/files; stop after requested proof."'
 )
+_LIVENESS_INTERVAL_SECONDS = 30.0
+_LIVENESS_LINE = "codex-multiprovider: Luna worker active; no completion claimed.\n"
+
+
+def _emit_liveness(stop_event: threading.Event) -> None:
+    while not stop_event.wait(_LIVENESS_INTERVAL_SECONDS):
+        try:
+            sys.stderr.write(_LIVENESS_LINE)
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            return
 
 
 def run(*, cwd: Path, prompt_file: Path | None) -> int:
@@ -79,13 +91,20 @@ def run(*, cwd: Path, prompt_file: Path | None) -> int:
             'web_search="disabled"',
             "-",
         ]
-        result = subprocess.run(
-            command,
-            input=prompt,
-            cwd=resolved_cwd,
-            env=environment,
-            check=False,
-        )
+        stop_event = threading.Event()
+        liveness_thread = threading.Thread(target=_emit_liveness, args=(stop_event,), daemon=True)
+        liveness_thread.start()
+        try:
+            result = subprocess.run(
+                command,
+                input=prompt,
+                cwd=resolved_cwd,
+                env=environment,
+                check=False,
+            )
+        finally:
+            stop_event.set()
+            liveness_thread.join()
         _verify_auth_link(auth_link, auth_file)
         return _shell_returncode(result.returncode)
 
