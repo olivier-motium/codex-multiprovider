@@ -32,10 +32,17 @@ def receipt_path() -> Path:
     return runtime_root() / "codex-capability.json"
 
 
-def probe(executable: str) -> dict[str, Any]:
+def probe(executable: str, *, codex_home: Path | None = None) -> dict[str, Any]:
     path = Path(executable).expanduser().resolve(strict=True)
     if not path.is_file() or not os.access(path, os.X_OK):
         raise CapabilityError("Codex executable is unavailable")
+    environment = None
+    if codex_home is not None:
+        resolved_home = codex_home.expanduser().resolve(strict=True)
+        if not resolved_home.is_dir():
+            raise CapabilityError("Codex probe home is unavailable")
+        environment = os.environ.copy()
+        environment["CODEX_HOME"] = str(resolved_home)
     process = subprocess.Popen(
         [str(path), "app-server", "--stdio"],
         stdin=subprocess.PIPE,
@@ -43,6 +50,7 @@ def probe(executable: str) -> dict[str, Any]:
         stderr=subprocess.DEVNULL,
         text=True,
         bufsize=1,
+        env=environment,
     )
     if process.stdin is None or process.stdout is None:
         raise CapabilityError("Codex app-server has no stdio")

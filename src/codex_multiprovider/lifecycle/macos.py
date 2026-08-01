@@ -9,13 +9,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from ..capability import CapabilityError, probe, verified
 from ..config import Config
 from ..paths import install_root, runtime_root, state_root
-from ..security import atomic_write, ensure_private_directory, validate_private_file
+from ..security import atomic_json, atomic_write, ensure_private_directory, validate_private_file
 
 CLAUDE_SDK_VERSION = "0.3.220"
 INSTALL_RECEIPT_SCHEMA = 1
@@ -32,13 +33,22 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
     config = Config.load()
     if not config.real_codex:
         raise LifecycleError("real Codex executable was not discovered; configure it first")
+    with tempfile.TemporaryDirectory(
+        prefix="codex-multiprovider-probe-", ignore_cleanup_errors=True
+    ) as temporary_home:
+        probe_home = Path(temporary_home)
+        probe_home.chmod(0o700)
+        receipt = probe(config.real_codex, codex_home=probe_home)
     skill_source = _luna_skill_source()
     skill_target = _luna_skill_target()
     previous_skill_paths = _receipt_skill_paths()
     codex_home = _ensure_owned_directory(_codex_home())
     skill_link = _ensure_owned_directory(codex_home / "skills") / "luna-worker"
     if skill_link.is_symlink():
-        if not _symlink_points_to(skill_link, skill_target):
+        if (
+            not _symlink_points_to(skill_link, skill_target)
+            or previous_skill_paths != (skill_link, skill_target)
+        ):
             raise LifecycleError(f"refusing to replace existing Luna skill link: {skill_link}")
     elif skill_link.exists():
         raise LifecycleError(f"refusing to replace existing Luna skill path: {skill_link}")
@@ -79,15 +89,23 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         destination = installed_skill / relative
         ensure_private_directory(destination.parent)
         atomic_write(destination, (skill_source / relative).read_bytes(), mode=0o600)
+    if not skill_link.is_symlink():
+        _write_install_receipt(skill_link, skill_target)
+        try:
+            skill_link.symlink_to(skill_target, target_is_directory=True)
+        except OSError:
+            if previous_skill_paths is None:
+                _install_receipt_path().unlink(missing_ok=True)
+            else:
+                _write_install_receipt(*previous_skill_paths)
+            raise
+    else:
+        _write_install_receipt(skill_link, skill_target)
     if previous_skill_paths is not None:
         previous_link, previous_target = previous_skill_paths
         if previous_link != skill_link and _symlink_points_to(previous_link, previous_target):
             previous_link.unlink()
-    _write_install_receipt(skill_link, skill_target)
-    if not skill_link.is_symlink():
-        skill_link.symlink_to(skill_target, target_is_directory=True)
 
-    receipt = probe(config.real_codex)
     return {
         "installed": True,
         "codex_cli_path": str(wrapper),
@@ -197,10 +215,15 @@ def _codex_home() -> Path:
 
 
 def _ensure_owned_directory(path: Path) -> Path:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.stat()
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = path.lstat()
+    except OSError as error:
+        raise LifecycleError(f"unable to create or inspect directory: {path}") from error
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise LifecycleError(f"directory is not owned by the current user: {path}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        raise LifecycleError(f"directory is group- or other-writable: {path}")
     return path
 
 
@@ -241,11 +264,7 @@ def _write_install_receipt(skill_link: Path, skill_target: Path) -> None:
         "luna_skill_link": str(skill_link.absolute()),
         "luna_skill_target": str(skill_target.resolve(strict=False)),
     }
-    atomic_write(
-        _install_receipt_path(),
-        (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode(),
-        mode=0o600,
-    )
+    atomic_json(_install_receipt_path(), payload)
 
 
 def _read_install_receipt() -> dict[str, str] | None:
@@ -285,10 +304,33 @@ def _receipt_skill_paths() -> tuple[Path, Path] | None:
 def _luna_skill_ready() -> tuple[bool, str]:
     link = _codex_home() / "skills" / "luna-worker"
     target = _luna_skill_target()
-    ready = _symlink_points_to(link, target) and all(
-        (target / relative).is_file() for relative in LUNA_SKILL_FILES
-    )
-    return ready, str(link)
+    try:
+        if _receipt_skill_paths() != (link, target):
+            return False, str(link)
+        for directory in (link.parent.parent, link.parent):
+            info = directory.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o022
+            ):
+                return False, str(link)
+        if not _symlink_points_to(link, target):
+            return False, str(link)
+        source = _luna_skill_source()
+        for relative in LUNA_SKILL_FILES:
+            installed = target / relative
+            info = installed.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+                or installed.read_bytes() != (source / relative).read_bytes()
+            ):
+                return False, str(link)
+    except (LifecycleError, OSError, RuntimeError, ValueError):
+        return False, str(link)
+    return True, str(link)
 
 
 def uninstall() -> dict[str, Any]:
