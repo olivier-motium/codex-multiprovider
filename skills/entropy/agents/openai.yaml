@@ -1,0 +1,4 @@
+interface:
+  display_name: "Entropy"
+  short_description: "Explore genuinely different solution paths"
+  default_prompt: "Use $entropy to explore decorrelated approaches before choosing the strongest evidence-backed solution."

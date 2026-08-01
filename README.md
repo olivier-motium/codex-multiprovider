@@ -2,7 +2,7 @@
 
 Use Kimi K3 and Claude inside Codex. Add exact-exhaustion account switching, Fable 5 Max review, and private ChatGPT Pro handoffs without modifying the signed app.
 
-`codex-multiprovider` is an unofficial, macOS-first toolkit. Provider routing and verified account handoff stay local. Its three Codex skills add bounded parallel investigation, a default Luna Max implementation lane, and a small private checkpoint between the browser and Codex.
+`codex-multiprovider` is an unofficial, macOS-first toolkit. Provider routing and verified account handoff stay local. Its four Codex skills add bounded parallel investigation, an evidence-based wider search protocol, a default Luna Max implementation lane, and a small private checkpoint between the browser and Codex.
 
 ## What it gives you
 
@@ -11,6 +11,7 @@ Use Kimi K3 and Claude inside Codex. Add exact-exhaustion account switching, Fab
 - **A hard-to-please second opinion.** Run an exact Fable 5 Max adviser with read-only tools, max effort, no session persistence, and a required final verdict.
 - **A bounded implementation lane.** When a Sol root delegates a non-trivial implementation slice, use the configured Luna Max worker with an explicit file and proof boundary.
 - **Parallel evidence when it earns its keep.** Explicitly invoke Heavy to split a question into distinct evidence lanes while one root agent owns judgment and stops when the evidence converges.
+- **A wider solution search without novelty theatre.** Invoke Entropy to run mechanically blind, semantically distinct lanes, then converge through one frozen evaluator and real-world evidence.
 - **A clean Codex ↔ ChatGPT Pro handoff.** Start or resume a Pro browser conversation and leave a small private checkpoint for the next Codex session instead of carrying a transcript through the repository.
 
 The bridge attaches through Codex's external CLI path. It does not modify the signed application bundle. Provider credentials stay in their native stores or come from a command you choose, and returned secrets are never persisted.
@@ -19,7 +20,7 @@ The Luna worker uses only the configured `real_codex` executable. It validates t
 
 This project is not affiliated with or endorsed by OpenAI, Anthropic, Moonshot AI, or OpenRouter. Product names are used only to describe interoperability.
 
-See [the architecture](docs/architecture.md), [account-continuity contract](docs/account-continuity.md), [Luna worker contract](skills/luna-worker/SKILL.md), [Heavy contract](skills/heavy/SKILL.md), [Pro browser skill contract](docs/chatgpt-pro-browser.md), and [release proof boundaries](RELEASE_READINESS.md).
+See [the architecture](docs/architecture.md), [account-continuity contract](docs/account-continuity.md), [Luna worker contract](skills/luna-worker/SKILL.md), [Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), [Pro browser skill contract](docs/chatgpt-pro-browser.md), and [release proof boundaries](RELEASE_READINESS.md).
 
 ## Status
 
@@ -27,7 +28,7 @@ This repository is a `0.1.0` alpha release candidate. Provider routing is the pr
 
 Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental until you complete the supervised gate in `RELEASE_READINESS.md`.
 
-The bundled Luna, Heavy, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links Luna into Codex as the default for bounded non-trivial implementation slices delegated by a Sol root. Heavy remains an explicit coordination method, not a model router or a claim of multi-model confidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
+The bundled Luna, Heavy, Entropy, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links Luna into Codex as the default for bounded non-trivial implementation slices delegated by a Sol root. Heavy remains an explicit coordination method, not a model router or a claim of multi-model confidence. Entropy engineers distinct search lanes but never claims statistical independence or substitutes model confidence for evidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
 
 ## Install
 
@@ -101,19 +102,21 @@ Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits.
 
 `codex-multiprovider install` installs the Luna skill without overwriting an
 existing path. From a repository checkout or unpacked source distribution, link
-the optional Heavy and ChatGPT Pro skills explicitly:
+the optional Heavy, Entropy, and ChatGPT Pro skills explicitly:
 
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s "$PWD/skills/heavy" \
   "${CODEX_HOME:-$HOME/.codex}/skills/heavy"
+ln -s "$PWD/skills/entropy" \
+  "${CODEX_HOME:-$HOME/.codex}/skills/entropy"
 ln -s "$PWD/skills/chatgpt-pro-browser" \
   "${CODEX_HOME:-$HOME/.codex}/skills/chatgpt-pro-browser"
 ```
 
 Restart Codex after adding a skill. If its destination exists, the link command fails instead of replacing it.
 
-Invoke `$heavy` only when distinct evidence lanes can improve the answer. It keeps synthesis with one root agent, prefers read-only workers, and does not expand the task's write or external-action authority. The Pro skill requires Codex's supported Computer Use skill and an already-authenticated ChatGPT browser session. See [the Heavy contract](skills/heavy/SKILL.md) and [the Pro browser contract](docs/chatgpt-pro-browser.md).
+Invoke `$heavy` only when distinct evidence lanes can improve the answer. It keeps synthesis with one root agent, prefers read-only workers, and does not expand the task's write or external-action authority. Invoke `$entropy` when a consequential problem needs decorrelated hypotheses before evidence-based convergence; it freezes the evaluator, evidence packet, data routes, and merge rules before generation. The Pro skill requires Codex's supported Computer Use skill and an already-authenticated ChatGPT browser session. See [the Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), and [Pro browser contract](docs/chatgpt-pro-browser.md).
 
 ## Account continuity
 
