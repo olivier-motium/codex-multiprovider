@@ -30,6 +30,12 @@ where = ["src"]
 [tool.setuptools.package-data]
 codex_multiprovider = ["worker/*.mjs", "worker/package.json", "worker/package-lock.json"]
 
+[tool.setuptools.data-files]
+"share/codex-multiprovider/skills/luna-worker" = ["skills/luna-worker/SKILL.md"]
+"share/codex-multiprovider/skills/luna-worker/agents" = [
+  "skills/luna-worker/agents/openai.yaml",
+]
+
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]

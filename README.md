@@ -27,7 +27,7 @@ This repository is a `0.1.0` alpha release candidate. Provider routing is the pr
 
 Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental until you complete the supervised gate in `RELEASE_READINESS.md`.
 
-The bundled Luna, Heavy, and ChatGPT Pro skills are source-distributed under `skills/`. Luna is the default for bounded non-trivial implementation slices delegated by a Sol root; Heavy is an explicit coordination method, not a model router or a claim of multi-model confidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
+The bundled Luna, Heavy, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links Luna into Codex as the default for bounded non-trivial implementation slices delegated by a Sol root. Heavy remains an explicit coordination method, not a model router or a claim of multi-model confidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
 
 ## Install
 
@@ -40,7 +40,10 @@ python3 -m venv .venv
 .venv/bin/codex-multiprovider doctor
 ```
 
-The installer prints the `CODEX_CLI_PATH` value to configure. It does not alter the signed application bundle or change accounts.
+The installer prints the `CODEX_CLI_PATH` value to configure, plus a stable
+`worker_cli_path` that does not depend on an activated virtual environment. It
+also installs the Luna skill as an owned link under the active Codex home. It
+does not alter the signed application bundle or change accounts.
 
 To expose that wrapper to Codex Desktop for the current macOS login session, use the exact path printed by `install`, then fully quit and reopen ChatGPT/Codex:
 
@@ -81,10 +84,14 @@ Use the adviser when you want an independent release, architecture, or code revi
 For a bounded non-trivial implementation slice delegated by a Sol root, route the work through Luna Max. It is the default implementation subagent whenever delegation is useful and the slice does not still require architectural judgment:
 
 ```bash
-codex-multiprovider worker luna --cwd "$PWD" --prompt-file luna-prompt.md
+"$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
+  --cwd "$PWD" --prompt-file luna-prompt.md
 ```
 
-The prompt must state the outcome, exact allowed files, relevant constraints, checks, and stop line. Use `codex-multiprovider worker luna`, never raw `codex exec`. The Sol root retains judgment and authority; it must inspect the diff and proof before claiming success.
+The prompt must state the outcome, exact allowed files, relevant constraints,
+checks, and stop line. Use the absolute `worker_cli_path` returned by install,
+never raw `codex exec`. The Sol root retains judgment and authority; it must
+inspect the diff and proof before claiming success.
 
 Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
 
@@ -92,14 +99,14 @@ Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits.
 
 ## Codex skills
 
-The Python wheel does not install the skills. From a repository checkout or unpacked source distribution, link the skills you want into Codex without overwriting an existing installation:
+`codex-multiprovider install` installs the Luna skill without overwriting an
+existing path. From a repository checkout or unpacked source distribution, link
+the optional Heavy and ChatGPT Pro skills explicitly:
 
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s "$PWD/skills/heavy" \
   "${CODEX_HOME:-$HOME/.codex}/skills/heavy"
-ln -s "$PWD/skills/luna-worker" \
-  "${CODEX_HOME:-$HOME/.codex}/skills/luna-worker"
 ln -s "$PWD/skills/chatgpt-pro-browser" \
   "${CODEX_HOME:-$HOME/.codex}/skills/chatgpt-pro-browser"
 ```
