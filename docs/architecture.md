@@ -2,7 +2,7 @@
 
 The architecture keeps Codex as the task and approval surface while routing each model through its configured provider runtime. Stock OpenAI stays in the signed core, Kimi uses the core's OpenRouter transport, and Claude runs through a small local Agent SDK worker.
 
-There are five local runtime paths, three repository-native skills, and no plugin registry.
+There are five local runtime paths, four repository-native skills, and no plugin registry.
 
 1. The installed wrapper starts the exact signed Codex app-server executable with current provider declarations.
 2. Stock OpenAI requests pass through unchanged. Kimi tasks remain in the signed core and use its OpenRouter Responses transport.
@@ -13,6 +13,8 @@ There are five local runtime paths, three repository-native skills, and no plugi
 The `chatgpt-pro-browser` skill is intentionally outside the bridge process. It drives only Codex's supported Computer Use surface, requires an already-authenticated browser, and writes a mode-0600 continuity artifact before the first provider send. It never treats that artifact as live provider truth.
 
 The `heavy` skill is also outside the bridge process. It is an explicitly invoked coordination contract for non-overlapping evidence lanes and root-owned synthesis. It adds no model router or runtime dependency, and invocation does not widen write, external-action, credential, or delegation authority.
+
+The `entropy` skill is also outside the bridge process. It partitions a consequential solution search into mechanically blind semantic lanes, freezes shared evidence and selection rules before generation, and converges through reality checks. It may use verified model-family diversity when approved routes are available, but it never treats model agreement as independent evidence or widens data-routing and external-action authority.
 
 The `luna-worker` skill is also outside the bridge process. It makes Luna Max the default implementation subagent when a Sol root has a bounded non-trivial coding slice ready to execute. Sol still owns framing, architecture, scope, review, and external authority. Installation creates a stable worker launcher, copies the wheel-bundled Luna skill into the private install root, and links it into the active Codex home without overwriting an existing path. The skill calls that pinned launcher rather than reconstructing raw `codex exec` flags.
 

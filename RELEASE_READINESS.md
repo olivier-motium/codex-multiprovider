@@ -2,7 +2,7 @@
 
 Release candidate: `0.1.0`
 
-The release candidate brings stock OpenAI, Kimi and Claude routing, an isolated Luna Max implementation worker, account continuity, Fable review, bounded Heavy investigation, and ChatGPT Pro handoffs into one local Codex toolkit. The proof below separates working source and installed structure from live-provider behavior that still needs a supervised canary.
+The release candidate brings stock OpenAI, Kimi and Claude routing, an isolated Luna Max implementation worker, account continuity, Fable review, bounded Heavy investigation, evidence-based Entropy search, and ChatGPT Pro handoffs into one local Codex toolkit. The proof below separates working source and installed structure from live-provider behavior that still needs a supervised canary.
 
 ## Implemented
 
@@ -13,14 +13,15 @@ The release candidate brings stock OpenAI, Kimi and Claude routing, an isolated 
 - isolated `gpt-5.6-luna` implementation worker pinned to max effort, an ephemeral workspace-write child, stdin-only prompts, a temporary authentication-safe Codex home, and no inherited resident routing;
 - installer-owned stable Luna launcher and implicitly routable skill link that make the isolated worker the default implementation subagent for bounded non-trivial coding slices while Sol retains judgment and integration;
 - explicit-only Heavy skill with non-overlapping evidence lanes, root-owned synthesis, convergence stopping, and no authority expansion;
+- Entropy skill with mechanically blind semantic lanes, frozen shared evidence and selection rules, privacy-aware provider routing, and reality-checked convergence;
 - owner-only account registry, weekly-window observation, exact-exhaustion gate, one-shot reset intent and verification, most-capacity account selection, atomic switch, restoration, and opt-in desktop restart;
 - ChatGPT Pro browser skill with live-state-first browser instructions and a private atomic compare-and-swap continuity artifact;
 - install, doctor, acceptance, uninstall, CI, packaging, and tests.
 
 ## Proof layers
 
-- Source: Ruff and all 92 Python tests pass locally on Python 3.14; the prior release gate also passed Python 3.11 and 3.13, and CI must re-run those versions for this change. A Node subprocess test also proves malformed Claude worker frames fail without echoing their contents. The standalone Pro helper passes on the Python 3.9 runtime bundled with current macOS development tools.
-- Artifact: sdist and wheel build with license, notice, worker, pinned npm lockfile, and the complete Luna skill; the source distribution also contains all three complete public skills and the scoped Heavy MIT license.
+- Source: Ruff and all 101 Python tests pass locally on Python 3.11 for this change; the prior release gate also passed Python 3.11 and 3.13, and CI must re-run both versions. A Node subprocess test also proves malformed Claude worker frames fail without echoing their contents. The standalone Pro helper passes on the Python 3.9 runtime bundled with current macOS development tools.
+- Artifact: sdist and wheel build with license, notice, worker, pinned npm lockfile, and the complete Luna skill; the source distribution also contains all four complete public skills and the scoped Heavy MIT license.
 - Installed: the wheel installs into a clean Python 3.14 environment, creates a stable Luna CLI plus an owned Codex skill link, and its provider wrapper reports the signed Codex version. Re-install is idempotent, conflicting skill paths fail closed, and uninstall removes only its exact owned link. The prior release gate separately proved a clean Python 3.11 installation.
 - Signed core: exact executable capability probe passes; stock OpenAI wrapper acceptance passes; every ready virtual picker row projects without configuration errors, while an installation with zero ready providers adds no virtual rows.
 - Kimi route: an isolated task reaches a loopback OpenRouter tripwire; no external provider is contacted.
@@ -28,6 +29,7 @@ The release candidate brings stock OpenAI, Kimi and Claude routing, an isolated 
 - Accounts: reset, uncertainty, no-credit fallback, candidate ranking, switch, restoration, and desktop-restart behavior use only synthetic accounts and fake app servers.
 - Pro browser skill: private creation, owner-only permissions, URL sanitization, transition invariants, compare-and-swap rejection, invalid-artifact handling, and symlink refusal use only synthetic local state. No browser or provider action is part of this deterministic gate.
 - Heavy skill: the portable two-file bundle, explicit activation, authority boundary, root-owned synthesis, convergence stop, partial-result failure boundary, and public metadata are source-validated. This proves the coordination contract, not that any future invocation obtained independent evidence or multi-model confidence.
+- Entropy skill: the portable three-file bundle, frozen evaluator and merge rules, shared evidence packet, provider-routing privacy gate, lane blindness, evidence semantics, and public metadata are source-validated. This proves the search contract, not current provider availability, statistical independence, or the quality of a future run.
 - Luna worker: a fake-executable suite proves the exact child arguments, private temporary-home shape, auth-link validation, prompt confinement, configured executable selection, raw output, return codes, signal normalization, and ordinary error cleanup. Lifecycle tests prove the stable installed command and exact skill-link ownership. A clean installed-wheel canary against signed Codex `0.146.0-alpha.9.2` visibly selected `gpt-5.6-luna`, max effort, no approvals, and workspace-write; exactly one child received the prompt on stdin, created only the requested 8-byte `LUNA-OK\n` file, returned `DONE-7f3a`, and left no child or temporary Codex home behind. A final hostile-routing canary through the installed stable command produced the exact model response `ROUTER-INSTALLED-FINAL` with no collaboration or subagent-router error.
 - Supply chain: Gitleaks and Actionlint pass in the release gate. `npm audit --omit=dev` reports no high or critical issues and three moderate entries in one transitive chain: the MCP SDK reaches a Windows-only Hono static-file path-traversal advisory. This macOS project configures no MCP server or static-file server, so that path is not reachable here; the pinned upstream SDK remains tracked rather than force-overridden to an incompatible major.
 
