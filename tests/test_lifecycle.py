@@ -21,7 +21,12 @@ def _fake_codex(tmp_path: Path) -> Path:
     executable.write_text(
         f"""#!{sys.executable}
 import json
+import os
+import pathlib
 import sys
+home = os.environ.get("CODEX_HOME")
+if not home or not pathlib.Path(home).is_dir():
+    raise SystemExit(2)
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message:
@@ -45,6 +50,13 @@ for line in sys.stdin:
     return executable
 
 
+def _failing_codex(tmp_path: Path) -> Path:
+    executable = tmp_path / "codex-failing"
+    executable.write_text(f"#!{sys.executable}\nraise SystemExit(1)\n", encoding="utf-8")
+    executable.chmod(0o700)
+    return executable
+
+
 def _prepare_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path]:
@@ -55,6 +67,25 @@ def _prepare_install(
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     Config(real_codex=str(_fake_codex(tmp_path))).save()
     return state, codex_home
+
+
+def test_install_probes_before_creating_codex_or_install_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    codex_home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_MULTIPROVIDER_HOME", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    Config(real_codex=str(_failing_codex(tmp_path))).save()
+
+    with pytest.raises(macos.CapabilityError):
+        macos.install(install_node=False)
+
+    assert not codex_home.exists()
+    assert not (codex_home / "skills").exists()
+    assert not install_root().exists()
+    assert not (codex_home / "skills" / "luna-worker").is_symlink()
 
 
 def test_install_doctor_acceptance_and_uninstall_preserve_accounts(
@@ -130,6 +161,115 @@ def test_luna_install_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert os.readlink(skill_link) == str((install_root() / "skills" / "luna-worker").resolve())
 
 
+def test_install_refuses_an_unattested_exact_skill_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o755, parents=True)
+    target = (install_root() / "skills" / "luna-worker").resolve()
+    link = skills / "luna-worker"
+    link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(macos.LifecycleError, match="refusing to replace"):
+        macos.install(install_node=False)
+
+    assert link.is_symlink()
+    assert os.readlink(link) == str(target)
+    assert not install_root().exists()
+
+
+def test_install_preserves_existing_safe_codex_directory_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    codex_home.mkdir(mode=0o755)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o755)
+    codex_home.chmod(0o755)
+    skills.chmod(0o755)
+
+    macos.install(install_node=False)
+
+    assert stat.S_IMODE(codex_home.stat().st_mode) == 0o755
+    assert stat.S_IMODE(skills.stat().st_mode) == 0o755
+
+
+def test_install_rejects_group_or_other_writable_codex_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    codex_home.mkdir(mode=0o755)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o755)
+    codex_home.chmod(0o775)
+    skills.chmod(0o755)
+
+    with pytest.raises(macos.LifecycleError, match="group- or other-writable"):
+        macos.install(install_node=False)
+
+    codex_home.chmod(0o755)
+    skills.chmod(0o775)
+    with pytest.raises(macos.LifecycleError, match="group- or other-writable"):
+        macos.install(install_node=False)
+
+    assert not install_root().exists()
+
+
+def test_luna_health_rejects_codex_directory_mode_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    macos.install(install_node=False)
+    skills = codex_home / "skills"
+
+    for directory in (codex_home, skills):
+        directory.chmod(0o775)
+        assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+        assert macos.acceptance("openai")["passed"] is False
+        directory.chmod(0o700)
+
+
+def test_luna_health_rejects_tampered_skill_until_reinstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_install(tmp_path, monkeypatch)
+    macos.install(install_node=False)
+    target = install_root() / "skills" / "luna-worker"
+    tampered = target / "SKILL.md"
+    tampered.write_bytes(b"tampered Luna skill\n")
+
+    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.acceptance("openai")["passed"] is False
+
+    macos.install(install_node=False)
+    assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
+
+    tampered.chmod(0o644)
+    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.acceptance("openai")["passed"] is False
+
+    macos.install(install_node=False)
+
+    for relative in macos.LUNA_SKILL_FILES:
+        installed = target / relative
+        assert installed.read_bytes() == (ROOT / "skills" / "luna-worker" / relative).read_bytes()
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
+    assert macos.acceptance("openai")["passed"] is True
+
+
+def test_luna_health_requires_the_install_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_install(tmp_path, monkeypatch)
+    macos.install(install_node=False)
+    (install_root() / "install-receipt.json").unlink()
+
+    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.acceptance("openai")["passed"] is False
+
+
 def test_luna_install_refuses_an_unowned_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -188,6 +328,33 @@ def test_reinstall_moves_the_owned_skill_link_between_codex_homes(
     assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
     assert macos.uninstall()["luna_skill_link_removed"] is True
     assert not second_link.is_symlink()
+
+
+def test_failed_home_migration_preserves_the_previous_route_and_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_install(tmp_path, monkeypatch)
+    first = macos.install(install_node=False)
+    first_link = Path(first["luna_skill_path"])
+    target = (install_root() / "skills" / "luna-worker").resolve()
+    second_home = tmp_path / "second-codex-home"
+    second_link = second_home / "skills" / "luna-worker"
+    monkeypatch.setenv("CODEX_HOME", str(second_home))
+    original = Path.symlink_to
+
+    def fail_new_link(link: Path, target: Path, *, target_is_directory: bool) -> None:
+        raise OSError("synthetic migration failure")
+
+    monkeypatch.setattr(Path, "symlink_to", fail_new_link)
+    with pytest.raises(OSError, match="synthetic migration failure"):
+        macos.install(install_node=False)
+    monkeypatch.setattr(Path, "symlink_to", original)
+
+    assert first_link.is_symlink()
+    assert not second_link.is_symlink()
+    assert macos._receipt_skill_paths() == (first_link, target)
+    assert macos.uninstall()["luna_skill_link_removed"] is True
+    assert not first_link.is_symlink()
 
 
 def test_install_receipt_precedes_skill_link_creation(
