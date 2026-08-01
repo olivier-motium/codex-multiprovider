@@ -32,11 +32,16 @@ Include the project rules Luna actually needs because the isolated worker delibe
 Prefer a mode-0600 temporary prompt file outside the repository, then run:
 
 ```bash
-codex-multiprovider worker luna --cwd "/absolute/clean/worktree" \
+"$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
+  --cwd "/absolute/clean/worktree" \
   --prompt-file "/absolute/private/luna-prompt.md"
 ```
 
-Stdin is also supported. Do not replace this command with raw `codex exec`: the launcher pins `gpt-5.6-luna`, max effort, workspace-write sandboxing, no approvals, ephemeral execution, the configured real Codex executable, and the isolated authentication-safe home.
+Use the absolute `worker_cli_path` printed by `codex-multiprovider install` when the
+operator configured a non-default state root. Stdin is also supported. Do not
+replace this command with raw `codex exec`: the launcher pins `gpt-5.6-luna`, max
+effort, workspace-write sandboxing, no approvals, ephemeral execution, the
+configured real Codex executable, and the isolated authentication-safe home.
 
 ## Integrate
 
