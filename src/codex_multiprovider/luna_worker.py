@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 
 from .config import Config
@@ -17,6 +20,34 @@ LUNA_DEVELOPER_INSTRUCTIONS = (
 )
 _LIVENESS_INTERVAL_SECONDS = 30.0
 _LIVENESS_LINE = "codex-multiprovider: Luna worker active; no completion claimed.\n"
+_INTERRUPT_GRACE_SECONDS = 1.0
+_PROCESS_GROUP_POLL_SECONDS = 0.01
+_PROMPT_FILE_ERROR = "prompt file must be an existing owner-only regular file; chmod 600"
+_PROMPT_WORKTREE_ERROR = (
+    "prompt file must be outside the worker cwd; move it outside --cwd"
+)
+
+
+class _ParentInterrupt(BaseException):
+    def __init__(self, signal_number: int) -> None:
+        super().__init__(signal_number)
+        self.signal_number = signal_number
+
+
+class _OneShotParentInterrupt:
+    def __init__(self) -> None:
+        self.signal_number: int | None = None
+        self._raises = True
+
+    def record_only(self) -> None:
+        self._raises = False
+
+    def __call__(self, signal_number: int, _frame: object) -> None:
+        if self.signal_number is not None:
+            return
+        self.signal_number = signal_number
+        if self._raises:
+            raise _ParentInterrupt(signal_number)
 
 
 def _emit_liveness(stop_event: threading.Event) -> None:
@@ -28,9 +59,63 @@ def _emit_liveness(stop_event: threading.Event) -> None:
             return
 
 
+def _process_group_exists(process_group: int) -> bool:
+    try:
+        os.killpg(process_group, 0)
+    except (PermissionError, ProcessLookupError):
+        return False
+    return True
+
+
+def _signal_process_group(process_group: int, signal_number: int) -> None:
+    with suppress(PermissionError, ProcessLookupError):
+        os.killpg(process_group, signal_number)
+
+
+def _wait_for_process_group_exit(
+    process: subprocess.Popen[bytes], process_group: int, timeout: float
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        process.poll()
+        if not _process_group_exists(process_group):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_PROCESS_GROUP_POLL_SECONDS, remaining))
+
+
+def _terminate_process_group(
+    process: subprocess.Popen[bytes], signal_number: int
+) -> None:
+    process_group = process.pid
+    _signal_process_group(process_group, signal_number)
+    if _wait_for_process_group_exit(process, process_group, _INTERRUPT_GRACE_SECONDS):
+        return
+    _signal_process_group(process_group, signal.SIGKILL)
+    try:
+        process.wait(timeout=_INTERRUPT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    _wait_for_process_group_exit(process, process_group, _INTERRUPT_GRACE_SECONDS)
+
+
+def _kill_remaining_process_group(process: subprocess.Popen[bytes]) -> None:
+    process_group = process.pid
+    if not _process_group_exists(process_group):
+        return
+    _signal_process_group(process_group, signal.SIGKILL)
+    if not _wait_for_process_group_exit(
+        process, process_group, _INTERRUPT_GRACE_SECONDS
+    ):
+        raise RuntimeError("Luna worker process group did not exit")
+
+
 def run(*, cwd: Path, prompt_file: Path | None) -> int:
     resolved_cwd = _resolve_cwd(cwd)
-    prompt = _read_prompt(prompt_file)
+    prompt = _read_prompt(prompt_file, resolved_cwd)
     executable = _configured_executable()
     auth_file = _validated_auth_file()
     environment = os.environ.copy()
@@ -91,22 +176,53 @@ def run(*, cwd: Path, prompt_file: Path | None) -> int:
             'web_search="disabled"',
             "-",
         ]
+        previous_handlers = {
+            signal.SIGTERM: signal.getsignal(signal.SIGTERM),
+            signal.SIGINT: signal.getsignal(signal.SIGINT),
+        }
+        parent_interrupt = _OneShotParentInterrupt()
         stop_event = threading.Event()
         liveness_thread = threading.Thread(target=_emit_liveness, args=(stop_event,), daemon=True)
-        liveness_thread.start()
+        interrupted_signal: int | None = None
+        result_returncode: int | None = None
+        process: subprocess.Popen[bytes] | None = None
         try:
-            result = subprocess.run(
+            signal.signal(signal.SIGTERM, parent_interrupt)
+            signal.signal(signal.SIGINT, parent_interrupt)
+            liveness_thread.start()
+            process = subprocess.Popen(
                 command,
-                input=prompt,
+                stdin=subprocess.PIPE,
                 cwd=resolved_cwd,
                 env=environment,
-                check=False,
+                start_new_session=True,
             )
+            process.communicate(input=prompt)
+            result_returncode = process.returncode
+            _kill_remaining_process_group(process)
+        except _ParentInterrupt as interruption:
+            interrupted_signal = interruption.signal_number
+            if process is not None:
+                _terminate_process_group(process, interrupted_signal)
+        except BaseException:
+            if process is not None:
+                _terminate_process_group(process, signal.SIGKILL)
+            raise
         finally:
+            parent_interrupt.record_only()
             stop_event.set()
-            liveness_thread.join()
+            if liveness_thread.ident is not None:
+                liveness_thread.join()
+            signal.signal(signal.SIGTERM, previous_handlers[signal.SIGTERM])
+            signal.signal(signal.SIGINT, previous_handlers[signal.SIGINT])
         _verify_auth_link(auth_link, auth_file)
-        return _shell_returncode(result.returncode)
+        if interrupted_signal is None:
+            interrupted_signal = parent_interrupt.signal_number
+        if interrupted_signal is not None:
+            return _shell_returncode(-interrupted_signal)
+        if result_returncode is None:
+            raise RuntimeError("Luna worker exited without a child status")
+        return _shell_returncode(result_returncode)
 
 
 def _resolve_cwd(cwd: Path) -> Path:
@@ -119,16 +235,23 @@ def _resolve_cwd(cwd: Path) -> Path:
     return resolved
 
 
-def _read_prompt(prompt_file: Path | None) -> bytes:
+def _read_prompt(prompt_file: Path | None, resolved_cwd: Path) -> bytes:
     try:
         if prompt_file is not None:
-            prompt = prompt_file.expanduser().read_bytes()
+            resolved_prompt = validate_private_file(prompt_file)
+            if resolved_cwd == resolved_prompt or resolved_cwd in resolved_prompt.parents:
+                raise ValueError(_PROMPT_WORKTREE_ERROR)
+            prompt = resolved_prompt.read_bytes()
         else:
             stream = getattr(sys.stdin, "buffer", sys.stdin)
             prompt = stream.read()
             if isinstance(prompt, str):
                 prompt = prompt.encode("utf-8")
-    except (OSError, UnicodeError) as error:
+    except ValueError:
+        raise
+    except (SecurityError, OSError, RuntimeError, UnicodeError) as error:
+        if prompt_file is not None:
+            raise ValueError(_PROMPT_FILE_ERROR) from error
         raise ValueError("worker prompt could not be read") from error
     if not isinstance(prompt, bytes):
         raise ValueError("worker prompt could not be read")

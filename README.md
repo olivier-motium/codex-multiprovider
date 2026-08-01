@@ -85,18 +85,49 @@ Use the adviser when you want an independent release, architecture, or code revi
 For a bounded non-trivial implementation slice delegated by a Sol root, route the work through Luna Max. It is the default implementation subagent whenever delegation is useful and the slice does not still require architectural judgment:
 
 ```bash
+prompt_file="$(mktemp /private/tmp/codex-luna-prompt.XXXXXX)"
+printf '%s\n' 'bounded outcome, allowed files, checks, and stop line' >"$prompt_file"
+chmod 600 "$prompt_file"
+trap 'rm -f -- "$prompt_file"' EXIT
 "$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
-  --cwd "$PWD" --prompt-file luna-prompt.md
+  --cwd "$PWD" --prompt-file "$prompt_file"
 ```
 
 The prompt must state the outcome, exact allowed files, relevant constraints,
 checks, and stop line. Use the absolute `worker_cli_path` returned by install,
 never raw `codex exec`. The Sol root retains judgment and authority; it must
-inspect the diff and proof before claiming success.
+inspect the diff and proof before claiming success. Pass the clean worktree root
+as `--cwd`; the launcher rejects private prompt files resolving inside that
+directory.
 
 Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
 
-Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits. An uncatchable `SIGKILL` can leave a user-only OS temporary directory until OS cleanup. This launcher does not claim protection against same-user malware. It has no wall-clock timeout; while a child remains pending, a daemon liveness thread waits 30 seconds before each emission of exactly `codex-multiprovider: Luna worker active; no completion claimed.` to stderr. The line is fixed and content-free, makes no completion claim, and does not mask a genuine signal or nonzero exit.
+Exactly one launcher owns one slice until terminal handback. Retain and poll its
+exact session handle; that handle is not an OS process ID. Liveness or silence
+means pending, not failure, and never authorizes termination, duplicate launch,
+repeated process probing, or Sol edits to Luna-owned files; read-only inspection
+is allowed. If the exact launcher handle is irrecoverably lost, one bounded
+read-only process check must positively confirm no worker remains; inspect
+worktree status and diff separately. The launcher sets no wall-clock timeout,
+but an upstream runner may still signal it; elapsed time alone is not failure.
+After an exact terminal failure, inspect the preserved diff before deciding on
+at most a changed retry. A retry prompt carries the remaining delta and required
+bounds, not a fresh orientation narrative.
+
+Divide checks into Luna worker-safe checks and Sol-owned host-only proof or
+separately authorized provider/device checks. Do not ask the sandboxed worker to
+prove inaccessible localhost databases, providers, emulators, deployments, or
+similar host/device behavior. After child construction, parent `SIGTERM` or
+`SIGINT` is forwarded to the isolated worker process group; remaining processes
+are SIGKILLed after a one-second grace window and the direct child is reaped.
+Inspect the diff for possible partial writes. Ordinary, nonzero, catchable parent-
+signal, and spawn-error exits clean up the temporary authentication home. A signal
+in the narrow process-construction window or an uncatchable launcher `SIGKILL`
+remains outside that guarantee. This launcher does not claim protection against
+same-user malware. While a child remains pending, a daemon liveness thread waits
+30 seconds before each emission of exactly `codex-multiprovider: Luna worker
+active; no completion claimed.` to stderr. The line is fixed and content-free,
+makes no completion claim, and does not mask a genuine signal or nonzero exit.
 
 ## Codex skills
 

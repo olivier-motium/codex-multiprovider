@@ -5,7 +5,10 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +25,18 @@ class _BinaryStdin:
 
 
 def _fake_codex(root: Path, name: str = "codex-fake") -> Path:
+    stubborn_child = root / "stubborn-child.py"
+    stubborn_child.write_text(
+        "import pathlib\n"
+        "import signal\n"
+        "import sys\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n"
+        "while True:\n"
+        "    signal.pause()\n",
+        encoding="utf-8",
+    )
     executable = root / name
     executable.write_text(
         f"#!{sys.executable}\n"
@@ -31,7 +46,9 @@ def _fake_codex(root: Path, name: str = "codex-fake") -> Path:
         "import pathlib\n"
         "import signal\n"
         "import stat\n"
+        "import subprocess\n"
         "import sys\n"
+        "import time\n"
         "\n"
         "home = pathlib.Path(os.environ['CODEX_HOME'])\n"
         "auth = home / 'auth.json'\n"
@@ -61,6 +78,28 @@ def _fake_codex(root: Path, name: str = "codex-fake") -> Path:
         "pathlib.Path(os.environ['LUNA_TRACE']).write_text(\n"
         "    json.dumps(snapshot, sort_keys=True), encoding='utf-8'\n"
         ")\n"
+        "grandchild = None\n"
+        "grandchild_ready = os.environ.get('LUNA_GRANDCHILD_READY')\n"
+        "if grandchild_ready:\n"
+        "    grandchild = subprocess.Popen(\n"
+        "        [sys.executable, os.environ['LUNA_STUBBORN_CHILD'], grandchild_ready]\n"
+        "    )\n"
+        "    while not pathlib.Path(grandchild_ready).exists():\n"
+        "        time.sleep(0.01)\n"
+        "ready_trace = os.environ.get('LUNA_READY_TRACE')\n"
+        "ready_barrier = os.environ.get('LUNA_READY_BARRIER')\n"
+        "if ready_trace and ready_barrier:\n"
+        "    pathlib.Path(ready_trace).write_text(\n"
+        "        json.dumps({\n"
+        "            'pid': os.getpid(),\n"
+        "            'home': str(home),\n"
+        "            'grandchild_pid': grandchild.pid if grandchild else None,\n"
+        "        }), encoding='utf-8'\n"
+        "    )\n"
+        "    pathlib.Path(ready_barrier).write_text('ready', encoding='utf-8')\n"
+        "    ready_release = os.environ.get('LUNA_READY_RELEASE')\n"
+        "    while ready_release and not pathlib.Path(ready_release).exists():\n"
+        "        time.sleep(0.01)\n"
         "stdout = os.environ.get('LUNA_STDOUT')\n"
         "if stdout is not None:\n"
         "    sys.stdout.buffer.write(stdout.encode('utf-8'))\n"
@@ -109,6 +148,7 @@ def _prepare(
     monkeypatch.setenv("CODEX_THREAD_ID", "must-not-pass")
     monkeypatch.setenv("CODEX_CLI_PATH", "must-not-pass")
     monkeypatch.setenv("LUNA_TRACE", str(trace))
+    monkeypatch.setenv("LUNA_STUBBORN_CHILD", str(tmp_path / "stubborn-child.py"))
     monkeypatch.setattr(sys, "stdin", _BinaryStdin(b"synthetic stdin prompt"))
     return fake, workspace, source_home, auth_file, trace
 
@@ -117,13 +157,37 @@ def _record(trace: Path) -> dict[str, object]:
     return json.loads(trace.read_text(encoding="utf-8"))
 
 
+def _private_prompt(path: Path, content: bytes = b"valid prompt") -> Path:
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def _wait_until(predicate: object, description: str) -> None:
+    assert callable(predicate)
+    deadline = time.monotonic() + 5.0
+    while not predicate():
+        if time.monotonic() >= deadline:
+            pytest.fail(f"timed out waiting for {description}")
+        time.sleep(0.01)
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def test_exact_command_isolated_environment_and_auth_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake, workspace, source_home, auth_file, trace = _prepare(tmp_path, monkeypatch)
     prompt = b"outcome prompt-only-marker\x00with bytes"
-    prompt_file = tmp_path / "prompt.md"
-    prompt_file.write_bytes(prompt)
+    prompt_file = _private_prompt(tmp_path / "prompt.md", prompt)
     monkeypatch.setenv("LUNA_PARENT_SENTINEL", "retained-environment-value")
     parent_environment = os.environ.copy()
 
@@ -330,6 +394,175 @@ def test_signal_exit_cleans_temporary_home(
     assert not Path(_record(trace)["home"]).exists()
 
 
+@pytest.mark.parametrize(
+    ("interrupt", "expected"),
+    [(signal.SIGTERM, 143), (signal.SIGINT, 130)],
+)
+@pytest.mark.parametrize("signal_scope", ["launcher", "process_group"])
+def test_parent_interrupt_kills_child_and_cleans_temporary_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: signal.Signals,
+    expected: int,
+    signal_scope: str,
+) -> None:
+    _, workspace, _, _, _ = _prepare(tmp_path, monkeypatch)
+    prompt_file = _private_prompt(tmp_path / "parent-interrupt-prompt.md")
+    readiness_trace = tmp_path / "readiness.json"
+    readiness_barrier = tmp_path / "readiness.barrier"
+    readiness_release = tmp_path / "readiness.release"
+    grandchild_ready = tmp_path / "grandchild.ready"
+    monkeypatch.setenv("LUNA_READY_TRACE", str(readiness_trace))
+    monkeypatch.setenv("LUNA_READY_BARRIER", str(readiness_barrier))
+    monkeypatch.setenv("LUNA_READY_RELEASE", str(readiness_release))
+    monkeypatch.setenv("LUNA_GRANDCHILD_READY", str(grandchild_ready))
+    environment = os.environ.copy()
+    launcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "codex_multiprovider",
+            "worker",
+            "luna",
+            "--cwd",
+            str(workspace),
+            "--prompt-file",
+            str(prompt_file),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environment,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    grandchild_pid: int | None = None
+    try:
+        _wait_until(readiness_barrier.exists, "the fake child's readiness barrier")
+        readiness = json.loads(readiness_trace.read_text(encoding="utf-8"))
+        child_pid = int(readiness["pid"])
+        grandchild_pid = int(readiness["grandchild_pid"])
+        temporary_home = Path(readiness["home"])
+        assert _pid_exists(child_pid)
+        assert _pid_exists(grandchild_pid)
+
+        if signal_scope == "launcher":
+            launcher.send_signal(interrupt)
+        else:
+            os.killpg(launcher.pid, interrupt)
+        _wait_until(lambda: launcher.poll() is not None, "the interrupted launcher")
+        assert launcher.returncode == expected
+        _wait_until(lambda: not _pid_exists(child_pid), "the interrupted child")
+        _wait_until(lambda: not _pid_exists(grandchild_pid), "the interrupted grandchild")
+        _wait_until(
+            lambda: not temporary_home.exists(), "the temporary Codex home cleanup"
+        )
+    finally:
+        readiness_release.write_text("release", encoding="utf-8")
+        if launcher.poll() is None:
+            try:
+                launcher.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                os.killpg(launcher.pid, signal.SIGKILL)
+                launcher.wait(timeout=5.0)
+        if child_pid is not None and _pid_exists(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+        if grandchild_pid is not None and _pid_exists(grandchild_pid):
+            os.kill(grandchild_pid, signal.SIGKILL)
+
+
+def test_signal_handlers_restore_after_ordinary_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, _ = _prepare(tmp_path, monkeypatch)
+
+    def sentinel(_signal_number: int, _frame: object) -> None:
+        raise AssertionError("sentinel signal handler was invoked")
+
+    previous_term = signal.signal(signal.SIGTERM, sentinel)
+    previous_int = signal.signal(signal.SIGINT, sentinel)
+    try:
+        assert luna_worker.run(cwd=workspace, prompt_file=None) == 0
+        restored = (
+            signal.getsignal(signal.SIGTERM) is sentinel,
+            signal.getsignal(signal.SIGINT) is sentinel,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+
+    assert restored == (True, True)
+
+
+def test_signal_during_finalization_maps_status_and_restores_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, _ = _prepare(tmp_path, monkeypatch)
+
+    def sentinel(_signal_number: int, _frame: object) -> None:
+        raise AssertionError("sentinel signal handler was invoked")
+
+    original_join = threading.Thread.join
+
+    def interrupt_join(thread: threading.Thread, timeout: float | None = None) -> None:
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+        original_join(thread, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", interrupt_join)
+    previous_term = signal.signal(signal.SIGTERM, sentinel)
+    previous_int = signal.signal(signal.SIGINT, sentinel)
+    try:
+        assert luna_worker.run(cwd=workspace, prompt_file=None) == 143
+        restored = (
+            signal.getsignal(signal.SIGTERM) is sentinel,
+            signal.getsignal(signal.SIGINT) is sentinel,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+
+    assert restored == (True, True)
+
+
+def test_parent_interrupt_handler_is_one_shot() -> None:
+    handler = luna_worker._OneShotParentInterrupt()
+
+    with pytest.raises(luna_worker._ParentInterrupt):
+        handler(signal.SIGTERM, None)
+    handler(signal.SIGINT, None)
+
+    assert handler.signal_number == signal.SIGTERM
+
+
+def test_normal_exit_kills_remaining_descendant_and_preserves_child_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, _ = _prepare(tmp_path, monkeypatch)
+    readiness_trace = tmp_path / "normal-readiness.json"
+    readiness_barrier = tmp_path / "normal-readiness.barrier"
+    grandchild_ready = tmp_path / "normal-grandchild.ready"
+    monkeypatch.setenv("LUNA_READY_TRACE", str(readiness_trace))
+    monkeypatch.setenv("LUNA_READY_BARRIER", str(readiness_barrier))
+    monkeypatch.setenv("LUNA_GRANDCHILD_READY", str(grandchild_ready))
+    child_pid: int | None = None
+    grandchild_pid: int | None = None
+
+    try:
+        assert luna_worker.run(cwd=workspace, prompt_file=None) == 0
+        readiness = json.loads(readiness_trace.read_text(encoding="utf-8"))
+        child_pid = int(readiness["pid"])
+        grandchild_pid = int(readiness["grandchild_pid"])
+        temporary_home = Path(readiness["home"])
+        _wait_until(lambda: not _pid_exists(child_pid), "the completed child")
+        _wait_until(lambda: not _pid_exists(grandchild_pid), "the residual grandchild")
+        assert not temporary_home.exists()
+    finally:
+        if child_pid is not None and _pid_exists(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+        if grandchild_pid is not None and _pid_exists(grandchild_pid):
+            os.kill(grandchild_pid, signal.SIGKILL)
+
+
 def test_spawn_error_cleans_temporary_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -345,7 +578,7 @@ def test_spawn_error_cleans_temporary_home(
         call["auth_is_symlink"] = (temporary_home / "auth.json").is_symlink()
         raise OSError("synthetic spawn error")
 
-    monkeypatch.setattr(luna_worker.subprocess, "run", fail_to_spawn)
+    monkeypatch.setattr(luna_worker.subprocess, "Popen", fail_to_spawn)
     with pytest.raises(OSError, match="synthetic spawn error"):
         luna_worker.run(cwd=workspace, prompt_file=None)
 
@@ -371,6 +604,71 @@ def test_stdout_and_stderr_are_inherited_without_rewriting(
     assert captured.err == "stderr-fidelity\n"
 
 
+def test_non_private_prompt_fails_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, trace = _prepare(tmp_path, monkeypatch)
+    prompt_file = tmp_path / "public-prompt.md"
+    prompt_file.write_bytes(b"must not spawn")
+    prompt_file.chmod(0o644)
+    spawned = False
+
+    def record_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("unsafe prompt spawned a child")
+
+    monkeypatch.setattr(luna_worker.subprocess, "Popen", record_spawn)
+    with pytest.raises(ValueError, match="chmod 600") as error:
+        luna_worker.run(cwd=workspace, prompt_file=prompt_file)
+
+    assert "must not spawn" not in str(error.value)
+    assert not spawned
+    assert not trace.exists()
+
+
+def test_prompt_inside_worker_cwd_fails_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, trace = _prepare(tmp_path, monkeypatch)
+    prompt_file = _private_prompt(workspace / "prompt.md", b"inside worktree")
+    spawned = False
+
+    def record_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("worktree prompt spawned a child")
+
+    monkeypatch.setattr(luna_worker.subprocess, "Popen", record_spawn)
+    with pytest.raises(ValueError, match="move it outside --cwd"):
+        luna_worker.run(cwd=workspace, prompt_file=prompt_file)
+
+    assert not spawned
+    assert not trace.exists()
+
+
+def test_prompt_symlink_resolving_inside_worker_cwd_fails_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, workspace, _, _, trace = _prepare(tmp_path, monkeypatch)
+    target = _private_prompt(workspace / "prompt-target.md", b"symlink target")
+    prompt_file = tmp_path / "prompt-link.md"
+    prompt_file.symlink_to(target)
+    spawned = False
+
+    def record_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("worktree-resolving prompt spawned a child")
+
+    monkeypatch.setattr(luna_worker.subprocess, "Popen", record_spawn)
+    with pytest.raises(ValueError, match="move it outside --cwd"):
+        luna_worker.run(cwd=workspace, prompt_file=prompt_file)
+
+    assert not spawned
+    assert not trace.exists()
+
+
 @pytest.mark.parametrize("prompt_kind", ["empty", "missing"])
 def test_empty_or_missing_prompt_fails_before_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_kind: str
@@ -378,7 +676,7 @@ def test_empty_or_missing_prompt_fails_before_spawn(
     _, workspace, _, _, trace = _prepare(tmp_path, monkeypatch)
     prompt_file = tmp_path / "prompt.md"
     if prompt_kind == "empty":
-        prompt_file.write_bytes(b"")
+        _private_prompt(prompt_file, b"")
     else:
         prompt_file = tmp_path / "missing-prompt.md"
 
@@ -402,8 +700,7 @@ def test_bad_cwd_and_auth_fail_before_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, workspace, _, auth_file, trace = _prepare(tmp_path, monkeypatch)
-    prompt_file = tmp_path / "prompt.md"
-    prompt_file.write_bytes(b"valid prompt")
+    prompt_file = _private_prompt(tmp_path / "prompt.md")
 
     with pytest.raises(ValueError, match="cwd"):
         luna_worker.run(cwd=tmp_path / "missing-cwd", prompt_file=prompt_file)
