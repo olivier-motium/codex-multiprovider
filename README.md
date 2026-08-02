@@ -85,18 +85,59 @@ Use the adviser when you want an independent release, architecture, or code revi
 For a bounded non-trivial implementation slice delegated by a Sol root, route the work through Luna Max. It is the default implementation subagent whenever delegation is useful and the slice does not still require architectural judgment:
 
 ```bash
+prompt_file="$(mktemp /private/tmp/codex-luna-prompt.XXXXXX)"
+printf '%s\n' 'bounded outcome, allowed files, checks, and stop line' >"$prompt_file"
+chmod 600 "$prompt_file"
+trap 'rm -f -- "$prompt_file"' EXIT
 "$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
-  --cwd "$PWD" --prompt-file luna-prompt.md
+  start --cwd "$PWD" --prompt-file "$prompt_file"
+rm -f -- "$prompt_file"
+
+# Re-read the durable handback at any later checkpoint.
+"$HOME/.codex-multiprovider/install/codex-multiprovider" --json \
+  worker luna status --cwd "$PWD"
 ```
 
 The prompt must state the outcome, exact allowed files, relevant constraints,
 checks, and stop line. Use the absolute `worker_cli_path` returned by install,
 never raw `codex exec`. The Sol root retains judgment and authority; it must
-inspect the diff and proof before claiming success.
+inspect the diff and proof before claiming success. Pass the clean worktree root
+as `--cwd`; the launcher rejects private prompt files resolving inside that
+directory.
 
 Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
 
-Cleanup is context-managed for ordinary, nonzero, signal, and spawn-error exits. An uncatchable `SIGKILL` can leave a user-only OS temporary directory until OS cleanup. This launcher does not claim protection against same-user malware. It has no wall-clock timeout; while a child remains pending, a daemon liveness thread waits 30 seconds before each emission of exactly `codex-multiprovider: Luna worker active; no completion claimed.` to stderr. The line is fixed and content-free, makes no completion claim, and does not mask a genuine signal or nonzero exit.
+`start` transfers the prompt and inherited worktree lock to a detached local
+supervisor before returning. The initiating shell, PTY, tool cell, or runner may
+then exit without terminating Luna. The canonical worktree path is the durable
+handle: use `status --cwd` at useful checkpoints and `cancel --cwd` only for an
+explicit stop. There is no worker-runtime timeout, so elapsed time and silence
+never become failure. Do not launch a duplicate or edit Luna-owned files while
+status is `starting`, `running`, or `orphaned`, or while a cancel request is
+pending; read-only inspection is allowed.
+
+Private atomic status records distinguish `succeeded`, `failed`, `cancelled`,
+and `interrupted`. A kernel lock admits exactly one generation for a worktree,
+and cancellation is bound to that generation so it cannot cross into a newer
+job. `status` reconciles owner loss against a fresh lock-protected read. If the
+detached supervisor is lost while its committed process-group witness still
+holds the owner lock, the job is reported as `orphaned`; verified `cancel`
+terminates that exact group even if the primary worker already exited. Otherwise
+the job becomes `interrupted`, and Sol inspects the preserved diff before
+deciding whether a remaining-delta retry has material value.
+
+Divide checks into Luna worker-safe checks and Sol-owned host-only proof or
+separately authorized provider/device checks. Do not ask the sandboxed worker to
+prove inaccessible localhost databases, providers, emulators, deployments, or
+similar host/device behavior. Explicit cancellation is observed by the detached
+supervisor, which sends `SIGTERM` to the verified primary worker, then sends
+`SIGKILL` to its witness-anchored process group after the worker exits or a
+one-second grace window elapses. It reaps the direct child and removes the
+temporary authentication home. Catchable signals delivered to the detached
+supervisor follow the same controlled cleanup path. The job record persists no
+prompt or worker output; the worktree diff and terminal status are the handback.
+This launcher does not claim protection against same-user malware or recovery
+from damage already written by a worker before an explicit cancellation.
 
 ## Codex skills
 
