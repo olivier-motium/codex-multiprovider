@@ -90,7 +90,12 @@ printf '%s\n' 'bounded outcome, allowed files, checks, and stop line' >"$prompt_
 chmod 600 "$prompt_file"
 trap 'rm -f -- "$prompt_file"' EXIT
 "$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
-  --cwd "$PWD" --prompt-file "$prompt_file"
+  start --cwd "$PWD" --prompt-file "$prompt_file"
+rm -f -- "$prompt_file"
+
+# Re-read the durable handback at any later checkpoint.
+"$HOME/.codex-multiprovider/install/codex-multiprovider" --json \
+  worker luna status --cwd "$PWD"
 ```
 
 The prompt must state the outcome, exact allowed files, relevant constraints,
@@ -102,32 +107,37 @@ directory.
 
 Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
 
-Exactly one launcher owns one slice until terminal handback. Retain and poll its
-exact session handle; that handle is not an OS process ID. Liveness or silence
-means pending, not failure, and never authorizes termination, duplicate launch,
-repeated process probing, or Sol edits to Luna-owned files; read-only inspection
-is allowed. If the exact launcher handle is irrecoverably lost, one bounded
-read-only process check must positively confirm no worker remains; inspect
-worktree status and diff separately. The launcher sets no wall-clock timeout,
-but an upstream runner may still signal it; elapsed time alone is not failure.
-After an exact terminal failure, inspect the preserved diff before deciding on
-at most a changed retry. A retry prompt carries the remaining delta and required
-bounds, not a fresh orientation narrative.
+`start` transfers the prompt and inherited worktree lock to a detached local
+supervisor before returning. The initiating shell, PTY, tool cell, or runner may
+then exit without terminating Luna. The canonical worktree path is the durable
+handle: use `status --cwd` at useful checkpoints and `cancel --cwd` only for an
+explicit stop. There is no worker-runtime timeout, so elapsed time and silence
+never become failure. Do not launch a duplicate or edit Luna-owned files while
+status is `starting`, `running`, or `orphaned`, or while a cancel request is
+pending; read-only inspection is allowed.
+
+Private atomic status records distinguish `succeeded`, `failed`, `cancelled`,
+and `interrupted`. A kernel lock admits exactly one generation for a worktree,
+and cancellation is bound to that generation so it cannot cross into a newer
+job. `status` reconciles owner loss against a fresh lock-protected read. If the
+detached supervisor is lost while its committed process-group witness still
+holds the owner lock, the job is reported as `orphaned`; verified `cancel`
+terminates that exact group even if the primary worker already exited. Otherwise
+the job becomes `interrupted`, and Sol inspects the preserved diff before
+deciding whether a remaining-delta retry has material value.
 
 Divide checks into Luna worker-safe checks and Sol-owned host-only proof or
 separately authorized provider/device checks. Do not ask the sandboxed worker to
 prove inaccessible localhost databases, providers, emulators, deployments, or
-similar host/device behavior. After child construction, parent `SIGTERM` or
-`SIGINT` is forwarded to the isolated worker process group; remaining processes
-are SIGKILLed after a one-second grace window and the direct child is reaped.
-Inspect the diff for possible partial writes. Ordinary, nonzero, catchable parent-
-signal, and spawn-error exits clean up the temporary authentication home. A signal
-in the narrow process-construction window or an uncatchable launcher `SIGKILL`
-remains outside that guarantee. This launcher does not claim protection against
-same-user malware. While a child remains pending, a daemon liveness thread waits
-30 seconds before each emission of exactly `codex-multiprovider: Luna worker
-active; no completion claimed.` to stderr. The line is fixed and content-free,
-makes no completion claim, and does not mask a genuine signal or nonzero exit.
+similar host/device behavior. Explicit cancellation is observed by the detached
+supervisor, which sends `SIGTERM` to the verified primary worker, then sends
+`SIGKILL` to its witness-anchored process group after the worker exits or a
+one-second grace window elapses. It reaps the direct child and removes the
+temporary authentication home. Catchable signals delivered to the detached
+supervisor follow the same controlled cleanup path. The job record persists no
+prompt or worker output; the worktree diff and terminal status are the handback.
+This launcher does not claim protection against same-user malware or recovery
+from damage already written by a worker before an explicit cancellation.
 
 ## Codex skills
 
