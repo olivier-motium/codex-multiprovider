@@ -19,8 +19,10 @@ from ..paths import install_root, runtime_root, state_root
 from ..security import atomic_json, atomic_write, ensure_private_directory, validate_private_file
 
 CLAUDE_SDK_VERSION = "0.3.220"
-INSTALL_RECEIPT_SCHEMA = 1
-LUNA_SKILL_FILES = ("SKILL.md", "agents/openai.yaml")
+INSTALL_RECEIPT_SCHEMA = 2
+ORCHESTRATOR_SKILL_NAME = "luna-orchestrator"
+LEGACY_LUNA_SKILL_NAME = "luna-worker"
+ORCHESTRATOR_SKILL_FILES = ("SKILL.md", "agents/openai.yaml")
 
 
 class LifecycleError(RuntimeError):
@@ -39,19 +41,25 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         probe_home = Path(temporary_home)
         probe_home.chmod(0o700)
         receipt = probe(config.real_codex, codex_home=probe_home)
-    skill_source = _luna_skill_source()
-    skill_target = _luna_skill_target()
     previous_skill_paths = _receipt_skill_paths()
+    legacy_skill_paths = _legacy_receipt_skill_paths()
     codex_home = _ensure_owned_directory(_codex_home())
-    skill_link = _ensure_owned_directory(codex_home / "skills") / "luna-worker"
+    skills_directory = _ensure_owned_directory(codex_home / "skills")
+    skill_link = skills_directory / ORCHESTRATOR_SKILL_NAME
+    skill_target = _orchestrator_skill_target()
     if skill_link.is_symlink():
         if (
             not _symlink_points_to(skill_link, skill_target)
             or previous_skill_paths != (skill_link, skill_target)
         ):
-            raise LifecycleError(f"refusing to replace existing Luna skill link: {skill_link}")
+            raise LifecycleError(
+                f"refusing to replace existing {ORCHESTRATOR_SKILL_NAME} skill link: "
+                f"{skill_link}"
+            )
     elif skill_link.exists():
-        raise LifecycleError(f"refusing to replace existing Luna skill path: {skill_link}")
+        raise LifecycleError(
+            f"refusing to replace existing {ORCHESTRATOR_SKILL_NAME} skill path: {skill_link}"
+        )
 
     root = ensure_private_directory(install_root())
     worker_root = ensure_private_directory(runtime_root() / "worker")
@@ -81,36 +89,49 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         _launcher_script("codex_multiprovider.credential"),
         mode=0o700,
     )
-    worker_cli = root / "codex-multiprovider"
-    atomic_write(worker_cli, _launcher_script("codex_multiprovider.cli"), mode=0o700)
+    cli_path = root / "codex-multiprovider"
+    atomic_write(cli_path, _launcher_script("codex_multiprovider.cli"), mode=0o700)
 
-    installed_skill = ensure_private_directory(root / "skills" / "luna-worker")
-    for relative in LUNA_SKILL_FILES:
+    installed_skill = ensure_private_directory(root / "skills" / ORCHESTRATOR_SKILL_NAME)
+    source = _orchestrator_skill_source()
+    for relative in ORCHESTRATOR_SKILL_FILES:
         destination = installed_skill / relative
         ensure_private_directory(destination.parent)
-        atomic_write(destination, (skill_source / relative).read_bytes(), mode=0o600)
-    if not skill_link.is_symlink():
-        _write_install_receipt(skill_link, skill_target)
-        try:
+        atomic_write(destination, (source / relative).read_bytes(), mode=0o600)
+
+    _write_install_receipt(skill_link, skill_target)
+    try:
+        if not skill_link.is_symlink():
             skill_link.symlink_to(skill_target, target_is_directory=True)
-        except OSError:
-            if previous_skill_paths is None:
-                _install_receipt_path().unlink(missing_ok=True)
-            else:
-                _write_install_receipt(*previous_skill_paths)
-            raise
-    else:
-        _write_install_receipt(skill_link, skill_target)
+    except OSError:
+        if previous_skill_paths is not None:
+            _write_install_receipt(*previous_skill_paths)
+        elif legacy_skill_paths is not None:
+            _write_legacy_install_receipt(*legacy_skill_paths)
+        else:
+            _install_receipt_path().unlink(missing_ok=True)
+        raise
+
     if previous_skill_paths is not None:
         previous_link, previous_target = previous_skill_paths
-        if previous_link != skill_link and _symlink_points_to(previous_link, previous_target):
+        if (previous_link, previous_target) != (skill_link, skill_target) and _symlink_points_to(
+            previous_link, previous_target
+        ):
             previous_link.unlink()
+    if legacy_skill_paths is not None:
+        legacy_link, legacy_target = legacy_skill_paths
+        if _symlink_points_to(legacy_link, legacy_target):
+            legacy_link.unlink()
+        if legacy_target == (install_root() / "skills" / LEGACY_LUNA_SKILL_NAME).resolve(
+            strict=False
+        ):
+            shutil.rmtree(legacy_target, ignore_errors=True)
 
     return {
         "installed": True,
         "codex_cli_path": str(wrapper),
-        "worker_cli_path": str(worker_cli),
-        "luna_skill_path": str(skill_link),
+        "cli_path": str(cli_path),
+        "orchestrator_skill_path": str(skill_link),
         "worker_ready": _claude_sdk_ready(worker_root) if config.claude_cli else True,
         "codex_user_agent": receipt["user_agent"],
     }
@@ -169,14 +190,14 @@ def doctor() -> dict[str, Any]:
     check("claude_worker", worker_ready, str(worker_root))
     wrapper = install_root() / "codex-multiprovider-codex"
     check("wrapper", _launcher_ready(wrapper, "codex_multiprovider.mux"), str(wrapper))
-    worker_cli = install_root() / "codex-multiprovider"
+    cli_path = install_root() / "codex-multiprovider"
     check(
-        "luna_worker_cli",
-        _launcher_ready(worker_cli, "codex_multiprovider.cli"),
-        str(worker_cli),
+        "cli",
+        _launcher_ready(cli_path, "codex_multiprovider.cli"),
+        str(cli_path),
     )
-    luna_skill_ok, luna_skill_detail = _luna_skill_ready()
-    check("luna_skill", luna_skill_ok, luna_skill_detail)
+    skill_ok, skill_detail = _installed_orchestrator_skill_ready()
+    check("orchestrator_skill", skill_ok, skill_detail)
     return {
         "ok": all(value["ok"] for value in checks.values()),
         "checks": checks,
@@ -227,19 +248,25 @@ def _ensure_owned_directory(path: Path) -> Path:
     return path
 
 
-def _luna_skill_source() -> Path:
+def _orchestrator_skill_source() -> Path:
     candidates = (
-        Path(sys.prefix) / "share" / "codex-multiprovider" / "skills" / "luna-worker",
-        Path(__file__).resolve().parents[3] / "skills" / "luna-worker",
+        Path(sys.prefix)
+        / "share"
+        / "codex-multiprovider"
+        / "skills"
+        / ORCHESTRATOR_SKILL_NAME,
+        Path(__file__).resolve().parents[3] / "skills" / ORCHESTRATOR_SKILL_NAME,
     )
     for candidate in candidates:
-        if all((candidate / relative).is_file() for relative in LUNA_SKILL_FILES):
+        if all((candidate / relative).is_file() for relative in ORCHESTRATOR_SKILL_FILES):
             return candidate
-    raise LifecycleError("bundled Luna skill files are unavailable")
+    raise LifecycleError("bundled Luna orchestrator skill files are unavailable")
 
 
-def _luna_skill_target() -> Path:
-    return (install_root() / "skills" / "luna-worker").expanduser().resolve(strict=False)
+def _orchestrator_skill_target() -> Path:
+    return (
+        install_root() / "skills" / ORCHESTRATOR_SKILL_NAME
+    ).expanduser().resolve(strict=False)
 
 
 def _symlink_points_to(link: Path, target: Path) -> bool:
@@ -259,53 +286,99 @@ def _install_receipt_path() -> Path:
 
 
 def _write_install_receipt(skill_link: Path, skill_target: Path) -> None:
-    payload = {
-        "schema": INSTALL_RECEIPT_SCHEMA,
-        "luna_skill_link": str(skill_link.absolute()),
-        "luna_skill_target": str(skill_target.resolve(strict=False)),
-    }
-    atomic_json(_install_receipt_path(), payload)
+    atomic_json(
+        _install_receipt_path(),
+        {
+            "schema": INSTALL_RECEIPT_SCHEMA,
+            "skill_name": ORCHESTRATOR_SKILL_NAME,
+            "skill_link": str(skill_link.absolute()),
+            "skill_target": str(skill_target.resolve(strict=False)),
+        },
+    )
 
 
-def _read_install_receipt() -> dict[str, str] | None:
+def _write_legacy_install_receipt(skill_link: Path, skill_target: Path) -> None:
+    atomic_json(
+        _install_receipt_path(),
+        {
+            "schema": 1,
+            "luna_skill_link": str(skill_link.absolute()),
+            "luna_skill_target": str(skill_target.resolve(strict=False)),
+        },
+    )
+
+
+def _read_install_receipt() -> tuple[Path, Path] | None:
     try:
         payload = json.loads(
             validate_private_file(_install_receipt_path()).read_text(encoding="utf-8")
         )
     except (OSError, RuntimeError, ValueError):
         return None
-    if not isinstance(payload, dict) or payload.get("schema") != INSTALL_RECEIPT_SCHEMA:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != INSTALL_RECEIPT_SCHEMA
+        or payload.get("skill_name") != ORCHESTRATOR_SKILL_NAME
+    ):
         return None
-    link = payload.get("luna_skill_link")
-    target = payload.get("luna_skill_target")
+    link = payload.get("skill_link")
+    target = payload.get("skill_target")
     if not isinstance(link, str) or not isinstance(target, str):
         return None
-    return {"luna_skill_link": link, "luna_skill_target": target}
+    return Path(link), Path(target)
 
 
 def _receipt_skill_paths() -> tuple[Path, Path] | None:
     receipt = _read_install_receipt()
     if receipt is None:
         return None
-    link = Path(receipt["luna_skill_link"])
-    target = Path(receipt["luna_skill_target"])
-    expected_target = _luna_skill_target()
+    link, target = receipt
     if (
         not link.is_absolute()
         or not target.is_absolute()
-        or target.resolve(strict=False) != expected_target
-        or link.name != "luna-worker"
+        or target.resolve(strict=False) != _orchestrator_skill_target()
+        or link.name != ORCHESTRATOR_SKILL_NAME
         or link.parent.name != "skills"
     ):
         return None
     return link, target
 
 
-def _luna_skill_ready() -> tuple[bool, str]:
-    link = _codex_home() / "skills" / "luna-worker"
-    target = _luna_skill_target()
+def _legacy_receipt_skill_paths() -> tuple[Path, Path] | None:
     try:
-        if _receipt_skill_paths() != (link, target):
+        payload = json.loads(
+            validate_private_file(_install_receipt_path()).read_text(encoding="utf-8")
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != 1:
+        return None
+    link = payload.get("luna_skill_link")
+    target = payload.get("luna_skill_target")
+    if not isinstance(link, str) or not isinstance(target, str):
+        return None
+    link_path = Path(link)
+    target_path = Path(target)
+    expected_target = (install_root() / "skills" / LEGACY_LUNA_SKILL_NAME).resolve(
+        strict=False
+    )
+    if (
+        not link_path.is_absolute()
+        or not target_path.is_absolute()
+        or target_path.resolve(strict=False) != expected_target
+        or link_path.name != LEGACY_LUNA_SKILL_NAME
+        or link_path.parent.name != "skills"
+    ):
+        return None
+    return link_path, target_path
+
+
+def _installed_orchestrator_skill_ready() -> tuple[bool, str]:
+    link = _codex_home() / "skills" / ORCHESTRATOR_SKILL_NAME
+    target = _orchestrator_skill_target()
+    try:
+        receipt = _receipt_skill_paths()
+        if receipt != (link, target):
             return False, str(link)
         for directory in (link.parent.parent, link.parent):
             info = directory.lstat()
@@ -317,8 +390,8 @@ def _luna_skill_ready() -> tuple[bool, str]:
                 return False, str(link)
         if not _symlink_points_to(link, target):
             return False, str(link)
-        source = _luna_skill_source()
-        for relative in LUNA_SKILL_FILES:
+        source = _orchestrator_skill_source()
+        for relative in ORCHESTRATOR_SKILL_FILES:
             installed = target / relative
             info = installed.lstat()
             if (
@@ -341,6 +414,13 @@ def uninstall() -> dict[str, Any]:
         if _symlink_points_to(skill_link, skill_target):
             skill_link.unlink()
             skill_link_removed = True
+    else:
+        legacy = _legacy_receipt_skill_paths()
+        if legacy is not None:
+            skill_link, skill_target = legacy
+            if _symlink_points_to(skill_link, skill_target):
+                skill_link.unlink()
+                skill_link_removed = True
     removed: list[str] = []
     for path in (install_root(), runtime_root()):
         if not path.exists():
@@ -352,7 +432,7 @@ def uninstall() -> dict[str, Any]:
     return {
         "uninstalled": True,
         "removed": removed,
-        "luna_skill_link_removed": skill_link_removed,
+        "skill_link_removed": skill_link_removed,
         "accounts_preserved": True,
     }
 
@@ -364,8 +444,8 @@ def acceptance(provider: str) -> dict[str, Any]:
             "real_codex",
             "codex_protocol",
             "wrapper",
-            "luna_worker_cli",
-            "luna_skill",
+            "cli",
+            "orchestrator_skill",
         }
     elif provider == "kimi":
         required = {"real_codex", "codex_protocol", "wrapper", "openrouter"}

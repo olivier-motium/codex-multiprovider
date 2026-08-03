@@ -1,14 +1,14 @@
 # Contributing
 
-Keep each change focused on one observable outcome. Start with a failing test or explicit acceptance condition, implement the smallest coherent fix, and delete the superseded path in the same change.
+Keep each change focused on one observable outcome. Implement the smallest
+coherent fix, delete the superseded path in the same change, and run the
+smallest existing check that directly executes the changed behavior.
 
 Before review:
 
-1. Run the canonical gate in `AGENTS.md`.
-2. Review the full diff, including generated lockfiles.
-3. State which layer was proved: source, artifact, installed, or live provider.
-4. State what was removed or why no deletion was appropriate.
-5. Disclose any compatibility behavior and the released contract requiring it.
+1. Review the full diff, including generated lockfiles.
+2. State which layer was exercised: source, artifact, installed, or live provider.
+3. Disclose any compatibility behavior and the released contract requiring it.
 
 Do not submit real credentials, transcripts, provider payloads, account identifiers, or machine-specific paths.
 

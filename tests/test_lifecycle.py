@@ -85,7 +85,7 @@ def test_install_probes_before_creating_codex_or_install_paths(
     assert not codex_home.exists()
     assert not (codex_home / "skills").exists()
     assert not install_root().exists()
-    assert not (codex_home / "skills" / "luna-worker").is_symlink()
+    assert not (codex_home / "skills" / "luna-orchestrator").is_symlink()
 
 
 def test_install_doctor_acceptance_and_uninstall_preserve_accounts(
@@ -98,25 +98,25 @@ def test_install_doctor_acceptance_and_uninstall_preserve_accounts(
     installed = macos.install(install_node=False)
     assert installed["installed"] is True
     assert Path(installed["codex_cli_path"]).is_file()
-    worker_cli = Path(installed["worker_cli_path"])
-    assert worker_cli.is_file()
-    assert os.access(worker_cli, os.X_OK)
+    cli_path = Path(installed["cli_path"])
+    assert cli_path.is_file()
+    assert os.access(cli_path, os.X_OK)
     result = subprocess.run(
-        [worker_cli, "--help"],
+        [cli_path, "--help"],
         check=False,
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0
     assert "codex-multiprovider" in result.stdout
-    skill_link = Path(installed["luna_skill_path"])
-    skill_target = install_root() / "skills" / "luna-worker"
-    assert skill_link == codex_home / "skills" / "luna-worker"
+    skill_link = Path(installed["orchestrator_skill_path"])
+    skill_target = install_root() / "skills" / "luna-orchestrator"
+    assert skill_link == codex_home / "skills" / "luna-orchestrator"
     assert skill_link.is_symlink()
     assert os.readlink(skill_link) == str(skill_target.resolve())
-    for relative in macos.LUNA_SKILL_FILES:
+    for relative in macos.ORCHESTRATOR_SKILL_FILES:
         assert (skill_target / relative).read_bytes() == (
-            ROOT / "skills" / "luna-worker" / relative
+            ROOT / "skills" / "luna-orchestrator" / relative
         ).read_bytes()
     assert stat.S_IMODE((install_root() / "install-receipt.json").stat().st_mode) == 0o600
     assert (install_root() / "openrouter-auth").is_file()
@@ -126,12 +126,12 @@ def test_install_doctor_acceptance_and_uninstall_preserve_accounts(
     assert report["checks"]["real_codex"]["ok"] is True
     assert report["checks"]["codex_protocol"]["ok"] is True
     assert report["checks"]["wrapper"]["ok"] is True
-    assert report["checks"]["luna_worker_cli"]["ok"] is True
-    assert report["checks"]["luna_skill"]["ok"] is True
+    assert report["checks"]["cli"]["ok"] is True
+    assert report["checks"]["orchestrator_skill"]["ok"] is True
     assert macos.acceptance("openai")["passed"] is True
     removed = macos.uninstall()
     assert removed["accounts_preserved"] is True
-    assert removed["luna_skill_link_removed"] is True
+    assert removed["skill_link_removed"] is True
     assert not skill_link.exists()
     assert not skill_link.is_symlink()
     assert not install_root().exists()
@@ -148,17 +148,48 @@ def test_install_never_arms_account_continuity(
     assert not account_state.exists()
 
 
-def test_luna_install_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_install_replaces_the_owned_legacy_luna_worker_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    legacy_target = install_root() / "skills" / "luna-worker"
+    legacy_target.mkdir(mode=0o700, parents=True)
+    (legacy_target / "SKILL.md").write_text("legacy worker", encoding="utf-8")
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o700, parents=True)
+    legacy_link = skills / "luna-worker"
+    legacy_link.symlink_to(legacy_target.resolve(), target_is_directory=True)
+    macos._write_legacy_install_receipt(legacy_link, legacy_target)
+
+    installed = macos.install(install_node=False)
+
+    new_link = Path(installed["orchestrator_skill_path"])
+    assert new_link == skills / "luna-orchestrator"
+    assert new_link.is_symlink()
+    assert not legacy_link.exists()
+    assert not legacy_link.is_symlink()
+    assert not legacy_target.exists()
+    assert macos._receipt_skill_paths() == (
+        new_link,
+        install_root() / "skills" / "luna-orchestrator",
+    )
+
+
+def test_orchestrator_install_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _prepare_install(tmp_path, monkeypatch)
 
     first = macos.install(install_node=False)
     second = macos.install(install_node=False)
 
-    assert second["worker_cli_path"] == first["worker_cli_path"]
-    assert second["luna_skill_path"] == first["luna_skill_path"]
-    skill_link = Path(second["luna_skill_path"])
+    assert second["cli_path"] == first["cli_path"]
+    assert second["orchestrator_skill_path"] == first["orchestrator_skill_path"]
+    skill_link = Path(second["orchestrator_skill_path"])
     assert skill_link.is_symlink()
-    assert os.readlink(skill_link) == str((install_root() / "skills" / "luna-worker").resolve())
+    assert os.readlink(skill_link) == str(
+        (install_root() / "skills" / "luna-orchestrator").resolve()
+    )
 
 
 def test_install_refuses_an_unattested_exact_skill_link(
@@ -167,8 +198,8 @@ def test_install_refuses_an_unattested_exact_skill_link(
     _, codex_home = _prepare_install(tmp_path, monkeypatch)
     skills = codex_home / "skills"
     skills.mkdir(mode=0o755, parents=True)
-    target = (install_root() / "skills" / "luna-worker").resolve()
-    link = skills / "luna-worker"
+    target = (install_root() / "skills" / "luna-orchestrator").resolve()
+    link = skills / "luna-orchestrator"
     link.symlink_to(target, target_is_directory=True)
 
     with pytest.raises(macos.LifecycleError, match="refusing to replace"):
@@ -216,7 +247,7 @@ def test_install_rejects_group_or_other_writable_codex_directories(
     assert not install_root().exists()
 
 
-def test_luna_health_rejects_codex_directory_mode_drift(
+def test_orchestrator_health_rejects_codex_directory_mode_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, codex_home = _prepare_install(tmp_path, monkeypatch)
@@ -225,56 +256,58 @@ def test_luna_health_rejects_codex_directory_mode_drift(
 
     for directory in (codex_home, skills):
         directory.chmod(0o775)
-        assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+        assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
         assert macos.acceptance("openai")["passed"] is False
         directory.chmod(0o700)
 
 
-def test_luna_health_rejects_tampered_skill_until_reinstall(
+def test_orchestrator_health_rejects_tampered_skill_until_reinstall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _prepare_install(tmp_path, monkeypatch)
     macos.install(install_node=False)
-    target = install_root() / "skills" / "luna-worker"
+    target = install_root() / "skills" / "luna-orchestrator"
     tampered = target / "SKILL.md"
-    tampered.write_bytes(b"tampered Luna skill\n")
+    tampered.write_bytes(b"tampered orchestrator skill\n")
 
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
     assert macos.acceptance("openai")["passed"] is False
 
     macos.install(install_node=False)
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is True
 
     tampered.chmod(0o644)
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
     assert macos.acceptance("openai")["passed"] is False
 
     macos.install(install_node=False)
 
-    for relative in macos.LUNA_SKILL_FILES:
+    for relative in macos.ORCHESTRATOR_SKILL_FILES:
         installed = target / relative
-        assert installed.read_bytes() == (ROOT / "skills" / "luna-worker" / relative).read_bytes()
+        assert installed.read_bytes() == (
+            ROOT / "skills" / "luna-orchestrator" / relative
+        ).read_bytes()
         assert stat.S_IMODE(installed.stat().st_mode) == 0o600
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is True
     assert macos.acceptance("openai")["passed"] is True
 
 
-def test_luna_health_requires_the_install_receipt(
+def test_orchestrator_health_requires_the_install_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _prepare_install(tmp_path, monkeypatch)
     macos.install(install_node=False)
     (install_root() / "install-receipt.json").unlink()
 
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
     assert macos.acceptance("openai")["passed"] is False
 
 
-def test_luna_install_refuses_an_unowned_destination(
+def test_orchestrator_install_refuses_an_unowned_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, codex_home = _prepare_install(tmp_path, monkeypatch)
-    conflicting = codex_home / "skills" / "luna-worker"
+    conflicting = codex_home / "skills" / "luna-orchestrator"
     codex_home.mkdir(mode=0o755)
     codex_home.chmod(0o755)
     (codex_home / "skills").mkdir(mode=0o755)
@@ -297,13 +330,13 @@ def test_uninstall_uses_receipt_after_codex_home_changes(
 ) -> None:
     _prepare_install(tmp_path, monkeypatch)
     installed = macos.install(install_node=False)
-    original_link = Path(installed["luna_skill_path"])
+    original_link = Path(installed["orchestrator_skill_path"])
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "different-codex-home"))
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is False
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
 
     removed = macos.uninstall()
 
-    assert removed["luna_skill_link_removed"] is True
+    assert removed["skill_link_removed"] is True
     assert not original_link.exists()
     assert not original_link.is_symlink()
 
@@ -313,20 +346,20 @@ def test_reinstall_moves_the_owned_skill_link_between_codex_homes(
 ) -> None:
     _, first_home = _prepare_install(tmp_path, monkeypatch)
     first = macos.install(install_node=False)
-    first_link = Path(first["luna_skill_path"])
+    first_link = Path(first["orchestrator_skill_path"])
     second_home = tmp_path / "second-codex-home"
     monkeypatch.setenv("CODEX_HOME", str(second_home))
 
     second = macos.install(install_node=False)
-    second_link = Path(second["luna_skill_path"])
+    second_link = Path(second["orchestrator_skill_path"])
 
-    assert first_link == first_home / "skills" / "luna-worker"
+    assert first_link == first_home / "skills" / "luna-orchestrator"
     assert not first_link.exists()
     assert not first_link.is_symlink()
-    assert second_link == second_home / "skills" / "luna-worker"
+    assert second_link == second_home / "skills" / "luna-orchestrator"
     assert second_link.is_symlink()
-    assert macos.doctor()["checks"]["luna_skill"]["ok"] is True
-    assert macos.uninstall()["luna_skill_link_removed"] is True
+    assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is True
+    assert macos.uninstall()["skill_link_removed"] is True
     assert not second_link.is_symlink()
 
 
@@ -335,10 +368,10 @@ def test_failed_home_migration_preserves_the_previous_route_and_receipt(
 ) -> None:
     _prepare_install(tmp_path, monkeypatch)
     first = macos.install(install_node=False)
-    first_link = Path(first["luna_skill_path"])
-    target = (install_root() / "skills" / "luna-worker").resolve()
+    first_link = Path(first["orchestrator_skill_path"])
+    target = (install_root() / "skills" / "luna-orchestrator").resolve()
     second_home = tmp_path / "second-codex-home"
-    second_link = second_home / "skills" / "luna-worker"
+    second_link = second_home / "skills" / "luna-orchestrator"
     monkeypatch.setenv("CODEX_HOME", str(second_home))
     original = Path.symlink_to
 
@@ -353,7 +386,7 @@ def test_failed_home_migration_preserves_the_previous_route_and_receipt(
     assert first_link.is_symlink()
     assert not second_link.is_symlink()
     assert macos._receipt_skill_paths() == (first_link, target)
-    assert macos.uninstall()["luna_skill_link_removed"] is True
+    assert macos.uninstall()["skill_link_removed"] is True
     assert not first_link.is_symlink()
 
 
@@ -372,7 +405,7 @@ def test_install_receipt_precedes_skill_link_creation(
         macos.install(install_node=False)
     monkeypatch.setattr(Path, "symlink_to", original)
 
-    assert macos.uninstall()["luna_skill_link_removed"] is False
+    assert macos.uninstall()["skill_link_removed"] is False
 
 
 def test_launcher_handles_shell_metacharacters_in_the_interpreter_path(
@@ -393,7 +426,7 @@ def test_launcher_handles_shell_metacharacters_in_the_interpreter_path(
 
     installed = macos.install(install_node=False)
     result = subprocess.run(
-        [installed["worker_cli_path"], "sentinel"],
+        [installed["cli_path"], "sentinel"],
         check=False,
         capture_output=True,
         text=True,
@@ -408,13 +441,13 @@ def test_uninstall_preserves_a_replaced_skill_path(
 ) -> None:
     _prepare_install(tmp_path, monkeypatch)
     installed = macos.install(install_node=False)
-    skill_link = Path(installed["luna_skill_path"])
+    skill_link = Path(installed["orchestrator_skill_path"])
     skill_link.unlink()
     skill_link.write_text("user replacement", encoding="utf-8")
 
     removed = macos.uninstall()
 
-    assert removed["luna_skill_link_removed"] is False
+    assert removed["skill_link_removed"] is False
     assert skill_link.read_text(encoding="utf-8") == "user replacement"
 
 

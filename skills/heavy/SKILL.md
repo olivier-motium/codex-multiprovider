@@ -24,7 +24,7 @@ Freeze the question, inspect the strongest available evidence, and identify what
 
 ## Constraints
 
-Do not use fixed lane counts or canned personas. Keep each packet bounded and self-contained. Parallel work must add information, not duplicate opinions. Stop spawning when evidence converges.
+Do not use fixed lane counts or canned personas. Keep each lane brief bounded and self-contained. Parallel work must add information, not duplicate opinions. Stop spawning when evidence converges.
 
 ## Evidence
 

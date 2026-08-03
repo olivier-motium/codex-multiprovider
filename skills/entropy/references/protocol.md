@@ -11,7 +11,7 @@ Knockouts:
 Rubric (3–6 criteria, total 100):
 Reality checks:
 Interpretation rules:
-Shared evidence/source packet:
+Shared evidence and sources:
 Permitted read-only tools and approved data routes:
 Collision and deduplication definition:
 Collision winner rule:
@@ -55,10 +55,10 @@ Isolation mechanism:
 Make the conventional center a real baseline. It may win. Use the same quality
 floor in every lane so diversity cannot excuse irrelevance or poor craft.
 
-Give every lane the identical frozen evidence/source packet and permitted
+Give every lane the identical frozen evidence and sources and permitted
 read-only tool scope. Before cross-provider dispatch, confirm that the route is
 approved, remove secrets and unnecessary private identifiers, and minimize the
-packet to what the lane needs. If the material cannot cross providers, use fresh
+shared inputs to what the lane needs. If the material cannot cross providers, use fresh
 isolated contexts on an approved family and report the reduced family diversity.
 
 ## Lane-output contract

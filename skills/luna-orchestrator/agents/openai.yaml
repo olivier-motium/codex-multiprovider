@@ -1,0 +1,11 @@
+interface:
+  display_name: "Luna Orchestrator"
+  short_description: "Visible Luna Max implementation tasks"
+  default_prompt: "Use $luna-orchestrator to coordinate these existing independent tracks as visible Luna Max tasks under one Sol integrator."
+  triggers:
+    - "/luna-orchestrator"
+    - "$luna-orchestrator"
+    - "orchestrate with Luna"
+    - "visible Luna tasks"
+policy:
+  allow_implicit_invocation: true

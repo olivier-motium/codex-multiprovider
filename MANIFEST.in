@@ -3,7 +3,6 @@ include CHANGELOG.md
 include CONTRIBUTING.md
 include LICENSE-MIT-MOTIUM-AI
 include PROVENANCE.md
-include RELEASE_READINESS.md
 include SECURITY.md
 recursive-include docs *.md
 recursive-include skills *.md *.yaml *.py

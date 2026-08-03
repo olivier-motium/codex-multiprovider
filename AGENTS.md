@@ -1,12 +1,17 @@
 # Repository instructions
 
+For every substantive build, implementation, fix, ship, finish, or delivery
+request, load and follow the bundled `$outcome-driven-delivery` method at
+`skills/outcome-driven-delivery/SKILL.md` before planning or implementation. The
+rules below add provider, security, and compatibility constraints only; they do
+not create extra milestones, reviews, test passes, packets, or pull requests.
+
 ## Outcome first
 
 1. Pursue the requested observable outcome by the shortest reasonable path.
-2. Plan non-trivial changes before editing. Change the plan when facts change.
-3. Validate the layer that matters. Unit tests do not prove installation, and installation does not prove the signed Codex app can use a provider.
-4. Lead with observed results. A source diff, task status, or unexecuted plan is not completion evidence.
-5. Preserve unrelated work and dirty primary checkouts. Use a clean worktree for overlapping or risky changes.
+2. Validate the layer that matters. Unit tests do not prove installation, and installation does not prove the signed Codex app can use a provider.
+3. Lead with observed results. A source diff, task status, or unexecuted plan is not completion evidence.
+4. Preserve unrelated work and dirty primary checkouts. Use a clean worktree for overlapping or risky changes.
 
 ## Simplicity and deletion
 
@@ -17,8 +22,7 @@
 5. Do not add aliases, dual reads, dual writes, migrations, deprecated paths, or compatibility shims unless a released public contract requires a deliberate major-version transition.
 6. After 1.0, make breaking changes through SemVer major releases and delete the old path. Do not accumulate permanent compatibility layers.
 7. A test either protects supported behavior or is removed. Do not keep skipped or expected-failure tests as documentation.
-8. Ask in every review: “What can be removed?” and “What old path did this change delete?”
-9. A module over roughly 800 lines requires a specific human simplification review. This is a review signal, not a mechanical CI rule.
+8. When a review is requested, ask: “What can be removed?” and “What old path did this change delete?”
 
 ## Safety and proof
 
@@ -40,6 +44,13 @@
 4. Every material finding receives an explicit accept, reject, or defer disposition.
 5. Reviewers are expected to challenge speculative machinery, compatibility baggage, and dead code.
 
-## Canonical gate
+## Visible Luna orchestration
 
-Run `python -m pytest`, `ruff check .`, `python -m build`, and `codex-multiprovider doctor --json`. For lifecycle or provider changes, also install the built wheel into a clean virtual environment and run the relevant explicit acceptance command.
+For two or more already-independent implementation tracks, or when the user
+explicitly asks for orchestration, use the installed `$luna-orchestrator` skill.
+Sol owns the outcome and integration; visible Luna Max tasks own non-overlapping
+tracks. Never use detached or hidden workers for implementation.
+
+For ordinary development, run the smallest existing check that directly
+executes the changed behavior. The release workflow owns its declared build and
+compatibility checks; this file creates no additional testing floor.

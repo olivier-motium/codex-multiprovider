@@ -37,7 +37,7 @@ Write these items before generating any candidate:
 2. Knockout constraints.
 3. Three to six weighted criteria totaling 100.
 4. Exact reality checks and interpretation rules.
-5. One shared evidence/source packet plus permitted read-only tools and data
+5. One set of shared evidence and sources plus permitted read-only tools and data
    routes.
 6. Exact collision, deduplication, shortlist, tie-break, and lane-diversity
    rules.
@@ -60,13 +60,13 @@ entropy with eccentricity. Avoid briefs such as “be creative,” “be unusual
 ### 3. Execute mechanically blind lanes
 
 Launch each lane in a fresh context. Pass only the frozen spec and that lane's
-brief, including the identical shared evidence/source packet and read-only tool
+brief, including the identical shared evidence and sources and read-only tool
 scope. Do not expose candidates, rankings, summaries, or reasoning from another
 lane before merge time. A persona instruction inside one shared context is not
 blindness.
 
 Before dispatch, confirm that every provider and tool is an approved route for
-the packet. Remove secrets and unnecessary private identifiers, and send only
+the shared inputs. Remove secrets and unnecessary private identifiers, and send only
 the minimum evidence needed for the lane. When cross-provider routing is not
 allowed, use fresh isolated lanes within an approved model family and disclose
 the reduced family diversity.
@@ -123,7 +123,7 @@ runner-up and the evidence that would reverse the choice.
 
 Include:
 
-- the frozen evaluator, evidence packet, merge rules, and lane briefs;
+- the frozen evaluator, shared inputs, merge rules, and lane briefs;
 - the actual models and efforts used;
 - candidate counts, knockout counts, and cross-lane collisions;
 - the conventional control result;
