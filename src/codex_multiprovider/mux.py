@@ -8,7 +8,7 @@ from contextlib import suppress
 from typing import Any
 
 from .capability import verified
-from .catalog import CLAUDE_MODELS, KIMI_MODEL, project_catalog
+from .catalog import CLAUDE_MODELS, OPENROUTER_MODELS, project_catalog
 from .config import Config
 from .paths import install_root, runtime_root
 from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
@@ -18,7 +18,7 @@ from .providers.claude import ClaudeError, ClaudeRuntime, normalize_start
 from .security import SecurityError
 
 OPENAI_PROVIDER = "openai"
-VIRTUAL_MODELS = {KIMI_MODEL, *CLAUDE_MODELS}
+VIRTUAL_MODELS = {*OPENROUTER_MODELS, *CLAUDE_MODELS}
 
 
 class MuxError(RuntimeError):
@@ -32,6 +32,7 @@ class Mux:
         self.config = config
         self.ledger = RequestLedger()
         self.thread_providers: dict[str, str] = {}
+        self.thread_models: dict[str, str] = {}
         self.baseline_model: str | None = None
         self.baseline_effort: object = None
         self.virtual_model: str | None = None
@@ -133,15 +134,25 @@ class Mux:
                 )
                 return
         if provider == kimi.PROVIDER and method == "turn/start":
-            kimi.normalize_bound_turn(params)
+            model = self._binding_model(thread_id)
+            if model not in OPENROUTER_MODELS:
+                self.parent.send(
+                    _rpc_error(
+                        request_id,
+                        "OpenRouter task binding is unavailable; restart after checking "
+                        "the task model.",
+                    )
+                )
+                return
+            kimi.normalize_bound_turn(params, model)
         if provider in {kimi.PROVIDER, CLAUDE_PROVIDER} and method == "thread/settings/update":
             selected = kimi.selected_model(params)
-            expected = KIMI_MODEL if provider == kimi.PROVIDER else self._binding_model(thread_id)
+            expected = self._binding_model(thread_id)
             if selected and selected != expected:
                 self.parent.send(
                     _rpc_error(
                         request_id,
-                        "A provider-bound task cannot switch providers; start a new task.",
+                        "A model-bound task cannot switch models or providers; start a new task.",
                     )
                 )
                 return
@@ -156,18 +167,18 @@ class Mux:
                     )
                 )
                 return
-            if model == KIMI_MODEL:
+            if model in OPENROUTER_MODELS:
                 if not self._kimi_ready():
                     self.parent.send(
                         _rpc_error(
                             request_id,
-                            "Kimi is unavailable until an OpenRouter credential "
+                            "OpenRouter models are unavailable until an OpenRouter credential "
                             "command is configured.",
                         )
                     )
                     return
                 params.setdefault("model", model)
-                kimi.normalize_start(params)
+                kimi.normalize_start(params, model)
                 self.ledger.put(
                     request_id,
                     method,
@@ -265,7 +276,7 @@ class Mux:
                 return False
             models: list[str] = []
             if self._kimi_ready():
-                models.append(KIMI_MODEL)
+                models.extend(OPENROUTER_MODELS)
             if self.claude is not None:
                 models.extend(CLAUDE_MODELS)
             return project_catalog(result, tuple(models))
@@ -280,10 +291,13 @@ class Mux:
             thread = result.get("thread")
             provider = pending.metadata.get("provider")
             if isinstance(thread, dict) and isinstance(thread.get("id"), str):
-                self.thread_providers[thread["id"]] = provider
+                thread_id = thread["id"]
+                self.thread_providers[thread_id] = provider
+                model = pending.metadata.get("model")
+                if provider == kimi.PROVIDER and model in OPENROUTER_MODELS:
+                    self.thread_models[thread_id] = model
                 if provider == CLAUDE_PROVIDER and self.claude:
                     cwd = pending.metadata.get("cwd")
-                    model = pending.metadata.get("model")
                     if isinstance(cwd, str) and isinstance(model, str):
                         try:
                             self.claude.bind_core_thread(thread, model, cwd)
@@ -319,8 +333,14 @@ class Mux:
         model = thread.get("model")
         if provider in {OPENAI_PROVIDER, kimi.PROVIDER, CLAUDE_PROVIDER}:
             self.thread_providers[thread_id] = provider
-        elif model == KIMI_MODEL:
+            if provider == kimi.PROVIDER:
+                if model in OPENROUTER_MODELS:
+                    self.thread_models[thread_id] = model
+                else:
+                    self.thread_models.pop(thread_id, None)
+        elif model in OPENROUTER_MODELS:
             self.thread_providers[thread_id] = kimi.PROVIDER
+            self.thread_models[thread_id] = model
         elif model in CLAUDE_MODELS:
             self.thread_providers[thread_id] = CLAUDE_PROVIDER
         if self.claude and self.claude.is_thread(thread_id):
@@ -344,10 +364,12 @@ class Mux:
         return self.thread_providers.get(thread_id)
 
     def _binding_model(self, thread_id: str | None) -> str | None:
-        if not thread_id or not self.claude:
+        if not thread_id:
             return None
-        binding = self.claude.store.get(thread_id)
-        return binding.model if binding else None
+        if self.claude and self.claude.is_thread(thread_id):
+            binding = self.claude.store.get(thread_id)
+            return binding.model if binding else None
+        return self.thread_models.get(thread_id)
 
     def _project_config(self, result: object) -> bool:
         if not isinstance(result, dict) or not isinstance(result.get("config"), dict):
@@ -360,8 +382,8 @@ class Mux:
         if self.virtual_model not in VIRTUAL_MODELS:
             return False
         config["model"] = self.virtual_model
-        config["model_reasoning_effort"] = self.virtual_effort or (
-            "max" if self.virtual_model == KIMI_MODEL else "medium"
+        config["model_reasoning_effort"] = self.virtual_effort or kimi.MODEL_DEFAULT_EFFORT.get(
+            self.virtual_model, "medium"
         )
         return True
 
@@ -405,6 +427,8 @@ class Mux:
             None,
         )
         effort = effort_edit.get("value") if isinstance(effort_edit, dict) else None
+        if virtual_model in kimi.OPENROUTER_MODELS:
+            effort = kimi.normalized_effort(virtual_model, effort)
         model_edit["value"] = self.baseline_model
         if isinstance(effort_edit, dict):
             effort_edit["value"] = self.baseline_effort

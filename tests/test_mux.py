@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from codex_multiprovider.catalog import CLAUDE_MODELS, KIMI_MODEL
+from codex_multiprovider.catalog import CLAUDE_MODELS, DEEPSEEK_MODEL, KIMI_MODEL
 from codex_multiprovider.config import Config
 from codex_multiprovider.mux import Mux
 from codex_multiprovider.protocol import RequestLedger, encode_frame
@@ -53,6 +53,7 @@ def _mux(*, verified: bool = True, credential: str | None = "credential-command"
     mux.config = Config(real_codex="/bin/true", openrouter_credential_command=credential)
     mux.ledger = RequestLedger()
     mux.thread_providers = {}
+    mux.thread_models = {}
     mux.baseline_model = "gpt-stock"
     mux.baseline_effort = "high"
     mux.virtual_model = None
@@ -89,7 +90,7 @@ def test_catalog_projection_is_gated_by_exact_executable_receipt() -> None:
     response = {"id": "models", "result": {"data": []}}
     assert mux._child_message(response) is True
     models = {item["model"] for item in response["result"]["data"]}
-    assert models == {KIMI_MODEL, *CLAUDE_MODELS}
+    assert models == {KIMI_MODEL, DEEPSEEK_MODEL, *CLAUDE_MODELS}
     blocked = _mux(verified=False)
     blocked.ledger.put("models", "model/list")
     untouched = {"id": "models", "result": {"data": []}}
@@ -104,6 +105,74 @@ def test_catalog_projects_no_virtual_rows_when_no_provider_is_ready() -> None:
     response = {"id": "models", "result": {"data": []}}
     assert mux._child_message(response) is False
     assert response["result"]["data"] == []
+
+
+@pytest.mark.parametrize("model", (KIMI_MODEL, DEEPSEEK_MODEL))
+def test_openrouter_model_start_and_bound_turn(model: str) -> None:
+    mux = _mux()
+    thread_id = f"{model}-thread"
+    start = {
+        "id": "start",
+        "method": "thread/start",
+        "params": {
+            "model": model,
+            "config": {
+                "model_reasoning_effort": "xhigh"
+                if model == DEEPSEEK_MODEL
+                else "invalid"
+            },
+        },
+    }
+    mux._parent_frame(encode_frame(start))
+    assert mux.core.values[-1]["params"]["modelProvider"] == "openrouter"
+    mux._child_message(
+        {
+            "id": "start",
+            "result": {
+                "thread": {
+                    "id": thread_id,
+                    "model": model,
+                    "modelProvider": "openrouter",
+                }
+            },
+        }
+    )
+    assert mux.thread_providers[thread_id] == "openrouter"
+    assert mux.thread_models[thread_id] == model
+
+    turn = {
+        "id": "turn",
+        "method": "turn/start",
+        "params": {
+            "threadId": thread_id,
+            "config": {"model_reasoning_effort": "xhigh"},
+            "collaborationMode": {"settings": {"model": "wrong"}},
+        },
+    }
+    mux._parent_frame(encode_frame(turn))
+    forwarded = mux.core.values[-1]["params"]
+    assert forwarded["model"] == model
+    assert forwarded["modelProvider"] == "openrouter"
+    assert forwarded["config"]["model_context_window"] == 1_048_576
+    assert forwarded["config"]["model_reasoning_effort"] == "max"
+    assert forwarded["collaborationMode"]["settings"]["model"] == model
+
+    other_model = DEEPSEEK_MODEL if model == KIMI_MODEL else KIMI_MODEL
+    before = len(mux.core.values)
+    mux._parent_frame(
+        encode_frame(
+            {
+                "id": "switch",
+                "method": "thread/settings/update",
+                "params": {
+                    "threadId": thread_id,
+                    "collaborationMode": {"settings": {"model": other_model}},
+                },
+            }
+        )
+    )
+    assert len(mux.core.values) == before
+    assert "cannot switch models or providers" in mux.parent.values[-1]["error"]["message"]
 
 
 def test_core_projection_failure_is_reported_without_stopping_forwarding(

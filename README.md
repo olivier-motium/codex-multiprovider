@@ -1,12 +1,12 @@
 # codex-multiprovider
 
-Use Kimi K3 and Claude inside Codex. Add exact-exhaustion account switching, Fable 5 Max review, and private ChatGPT Pro handoffs without modifying the signed app.
+Use Kimi K3, DeepSeek V4 Flash, and Claude inside Codex. Add exact-exhaustion account switching, Fable 5 Max review, and private ChatGPT Pro handoffs without modifying the signed app.
 
 `codex-multiprovider` is an unofficial, macOS-first toolkit. Provider routing and verified account handoff stay local. Its five Codex skills add outcome-driven delivery, bounded parallel investigation, a wider search protocol, visible Luna Max task orchestration, and a small private checkpoint between the browser and Codex.
 
 ## What it gives you
 
-- **More models in the Codex picker.** Use Kimi K3 through OpenRouter or Claude Sonnet, Opus, and Fable through your local Claude Code runtime. Stock OpenAI models continue through the signed Codex core.
+- **More models in the Codex picker.** Use Kimi K3 and DeepSeek V4 Flash through OpenRouter or Claude Sonnet, Opus, and Fable through your local Claude Code runtime. Stock OpenAI models continue through the signed Codex core.
 - **Account continuity at actual exhaustion.** Once OpenAI reports that the active account's weekly allowance is 100% used, the watcher can consume one explicitly enabled banked reset or switch to another pre-registered account you control. It does nothing while capacity remains.
 - **A hard-to-please second opinion.** Run an exact Fable 5 Max adviser with read-only tools, max effort, no session persistence, and a required final verdict.
 - **Outcome-driven delivery.** Ship one requested outcome as one delivery and one pull request, using only the checks, review, and orchestration that materially serve it.
@@ -31,7 +31,7 @@ The bundled outcome-driven delivery, Luna orchestrator, Heavy, Entropy, and Chat
 
 ## Install
 
-You need the Codex desktop CLI, plus an OpenRouter credential for Kimi and/or a local Claude Code installation for Claude. Heavy uses Codex delegation only when the task already permits it. The Pro skill separately requires an already-authenticated ChatGPT browser session.
+You need the Codex desktop CLI, plus an OpenRouter credential when using Kimi or DeepSeek, and/or a local Claude Code installation for Claude. Heavy uses Codex delegation only when the task already permits it. The Pro skill separately requires an already-authenticated ChatGPT browser session.
 
 ```bash
 python3 -m venv .venv

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codex-multiprovider"
 version = "0.1.2"
-description = "Run Kimi and Claude from Codex with visible Luna orchestration, account continuity, and Pro handoffs"
+description = "Run Kimi, DeepSeek, and Claude from Codex with visible Luna orchestration, account continuity, and Pro handoffs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
