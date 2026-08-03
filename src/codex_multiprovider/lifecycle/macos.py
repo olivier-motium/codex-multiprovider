@@ -89,6 +89,12 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         _launcher_script("codex_multiprovider.credential"),
         mode=0o700,
     )
+    keychain_helper = root / "openrouter-keychain"
+    atomic_write(
+        keychain_helper,
+        _launcher_script("codex_multiprovider.keychain"),
+        mode=0o700,
+    )
     cli_path = root / "codex-multiprovider"
     atomic_write(cli_path, _launcher_script("codex_multiprovider.cli"), mode=0o700)
 
@@ -190,6 +196,11 @@ def doctor() -> dict[str, Any]:
     check("claude_worker", worker_ready, str(worker_root))
     wrapper = install_root() / "codex-multiprovider-codex"
     check("wrapper", _launcher_ready(wrapper, "codex_multiprovider.mux"), str(wrapper))
+    if real and _is_desktop_codex(real):
+        environment_ok, environment_detail = _desktop_environment_ready(wrapper)
+        check("desktop_environment", environment_ok, environment_detail)
+        runtime_ok, runtime_detail = _desktop_runtime_ready(real)
+        check("desktop_runtime", runtime_ok, runtime_detail)
     cli_path = install_root() / "codex-multiprovider"
     check(
         "cli",
@@ -227,6 +238,86 @@ def _launcher_ready(path: Path, module: str) -> bool:
         )
     except OSError:
         return False
+
+
+def _is_desktop_codex(real_codex: Path) -> bool:
+    return real_codex.parts[-3:] == ("Contents", "Resources", "codex") and any(
+        part in {"ChatGPT.app", "Codex.app"} for part in real_codex.parts
+    )
+
+
+def _desktop_environment_ready(wrapper: Path) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            ["/bin/launchctl", "getenv", "CODEX_CLI_PATH"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, "could not read the desktop launch environment"
+    configured = result.stdout.strip()
+    if result.returncode == 0 and configured == str(wrapper):
+        return True, "CODEX_CLI_PATH points to the installed wrapper"
+    return False, "CODEX_CLI_PATH is not the installed wrapper"
+
+
+def _desktop_runtime_ready(real_codex: Path) -> tuple[bool, str]:
+    app_name = next(
+        (part for part in real_codex.parts if part in {"ChatGPT.app", "Codex.app"}),
+        None,
+    )
+    if app_name is None:
+        return False, "desktop application bundle was not identified"
+    app_executable = str(Path("/Applications") / app_name / "Contents" / "MacOS" / app_name.removesuffix(".app"))
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,command="],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, "could not inspect the desktop process tree"
+    state = _desktop_process_state(result.stdout, app_executable)
+    if state == "stopped":
+        return True, "desktop is not running; its next launch will load the wrapper"
+    if state == "integrated":
+        return True, "running desktop app-server is routed through the wrapper"
+    return False, "running desktop app-server is stale; fully quit and reopen Codex"
+
+
+def _desktop_process_state(processes: str, app_executable: str) -> str:
+    rows: dict[int, tuple[int, str]] = {}
+    for line in processes.splitlines():
+        fields = line.strip().split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        try:
+            pid, parent = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        rows[pid] = (parent, fields[2])
+    roots = {pid for pid, (_, command) in rows.items() if command == app_executable}
+    if not roots:
+        return "stopped"
+    descendants = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for pid, (parent, _) in rows.items():
+            if parent in descendants and pid not in descendants:
+                descendants.add(pid)
+                changed = True
+    if any(
+        "-m codex_multiprovider.mux" in rows[pid][1]
+        for pid in descendants
+        if pid not in roots
+    ):
+        return "integrated"
+    return "stale"
 
 
 def _codex_home() -> Path:
@@ -454,6 +545,9 @@ def acceptance(provider: str) -> dict[str, Any]:
     else:
         raise LifecycleError(f"unknown provider: {provider}")
     checks = report["checks"]
+    required.update(
+        name for name in ("desktop_environment", "desktop_runtime") if name in checks
+    )
     if provider == "kimi":
         helper = install_root() / "openrouter-auth"
         credential_ok = False

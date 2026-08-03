@@ -6,7 +6,7 @@ The toolkit runs as a local bridge and leaves the signed Codex bundle untouched,
 
 - The signed Codex bundle is never modified.
 - Interprocess traffic uses stdio; no network listener is opened by the bridge.
-- Credentials are read into memory only and are never written to configuration, logs, receipts, or diagnostics.
+- Credentials are never written to configuration, logs, receipts, command arguments, or diagnostics. The optional OpenRouter migration persists only the credential itself in the current user's macOS login Keychain through the Security framework; normal provider reads keep it in process memory.
 - Diagnostics contain bounded metadata and opaque fingerprints, never prompt or completion bodies.
 - Account authentication files must be regular files owned by the current user and inaccessible to group or world.
 - Authentication replacement uses an exclusive lock, a protected preimage, atomic rename, verification, and bounded restoration on failure.

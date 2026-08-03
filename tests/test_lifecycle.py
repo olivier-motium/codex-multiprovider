@@ -148,6 +148,23 @@ def test_install_never_arms_account_continuity(
     assert not account_state.exists()
 
 
+def test_desktop_process_state_distinguishes_stale_and_integrated_runtime() -> None:
+    executable = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+    stale = """\
+625 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+1477 625 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+"""
+    integrated = """\
+625 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+1477 625 /venv/bin/python -m codex_multiprovider.mux app-server
+1480 1477 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+"""
+
+    assert macos._desktop_process_state("", executable) == "stopped"
+    assert macos._desktop_process_state(stale, executable) == "stale"
+    assert macos._desktop_process_state(integrated, executable) == "integrated"
+
+
 def test_install_replaces_the_owned_legacy_luna_worker_skill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
