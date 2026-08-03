@@ -87,10 +87,34 @@ def test_thread_list_and_search_process_every_restored_thread() -> None:
 def test_catalog_projection_is_gated_by_exact_executable_receipt() -> None:
     mux = _mux(verified=True)
     mux.ledger.put("models", "model/list")
-    response = {"id": "models", "result": {"data": []}}
+    response = {
+        "id": "models",
+        "result": {
+            "data": [
+                {
+                    "model": KIMI_MODEL,
+                    "displayName": "Kimi placeholder",
+                    "hidden": True,
+                    "nativeField": "preserved",
+                },
+                *(
+                    {
+                        "model": model,
+                        "displayName": "Claude placeholder",
+                        "hidden": True,
+                    }
+                    for model in CLAUDE_MODELS
+                ),
+            ]
+        },
+    }
     assert mux._child_message(response) is True
-    models = {item["model"] for item in response["result"]["data"]}
+    projected = {item["model"]: item for item in response["result"]["data"]}
+    models = set(projected)
     assert models == {KIMI_MODEL, DEEPSEEK_MODEL, *CLAUDE_MODELS}
+    assert all(projected[model]["hidden"] is False for model in models)
+    assert projected[KIMI_MODEL]["displayName"] == "Kimi K3 (OpenRouter)"
+    assert projected[KIMI_MODEL]["nativeField"] == "preserved"
     blocked = _mux(verified=False)
     blocked.ledger.put("models", "model/list")
     untouched = {"id": "models", "result": {"data": []}}

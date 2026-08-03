@@ -25,7 +25,7 @@ def picker_model(model: str) -> dict[str, Any]:
         efforts = _efforts(("low", "high", "max"), "Kimi")
         default = "max"
         context = 1_048_576
-        input_modalities = ["text"]
+        input_modalities = ["text", "image"]
     elif model == DEEPSEEK_MODEL:
         display = "DeepSeek V4 Flash (OpenRouter)"
         description = "DeepSeek V4 Flash through the configured OpenRouter account."
@@ -41,7 +41,7 @@ def picker_model(model: str) -> dict[str, Any]:
         efforts = _efforts(("low", "medium", "high", "xhigh", "max"), "Claude")
         default = "medium"
         context = 1_000_000
-        input_modalities = ["text"]
+        input_modalities = ["text", "image"]
     else:
         raise ValueError(f"unsupported virtual model: {model}")
     return {
@@ -70,13 +70,22 @@ def project_catalog(result: object, models: tuple[str, ...]) -> bool:
         return False
     data = result["data"]
     existing = {
-        item.get("model")
+        item["model"]: item
         for item in data
         if isinstance(item, dict) and isinstance(item.get("model"), str)
     }
     changed = False
     for model in models:
-        if model not in existing:
-            data.append(picker_model(model))
+        projected = picker_model(model)
+        current = existing.get(model)
+        if current is None:
+            data.append(projected)
+            changed = True
+            continue
+        if any(current.get(key) != value for key, value in projected.items()):
+            # New Codex builds may ship hidden placeholders for provider models.
+            # Refresh the fields this bridge owns while retaining any new native
+            # metadata on the core row.
+            current.update(projected)
             changed = True
     return changed
