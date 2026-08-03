@@ -25,7 +25,7 @@ def picker_model(model: str) -> dict[str, Any]:
         efforts = _efforts(("low", "high", "max"), "Kimi")
         default = "max"
         context = 1_048_576
-        input_modalities = ["text", "image"]
+        input_modalities = ["text"]
     elif model == DEEPSEEK_MODEL:
         display = "DeepSeek V4 Flash (OpenRouter)"
         description = "DeepSeek V4 Flash through the configured OpenRouter account."
@@ -41,7 +41,7 @@ def picker_model(model: str) -> dict[str, Any]:
         efforts = _efforts(("low", "medium", "high", "xhigh", "max"), "Claude")
         default = "medium"
         context = 1_000_000
-        input_modalities = ["text", "image"]
+        input_modalities = ["text"]
     else:
         raise ValueError(f"unsupported virtual model: {model}")
     return {

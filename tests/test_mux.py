@@ -139,6 +139,13 @@ def test_openrouter_model_start_and_bound_turn(model: str) -> None:
     )
     assert mux.thread_providers[thread_id] == "openrouter"
     assert mux.thread_models[thread_id] == model
+    mux._record_notification_owner(
+        {
+            "method": "thread/started",
+            "params": {"thread": {"id": thread_id, "modelProvider": "openrouter"}},
+        }
+    )
+    assert mux.thread_models[thread_id] == model
 
     turn = {
         "id": "turn",

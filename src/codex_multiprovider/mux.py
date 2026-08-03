@@ -294,6 +294,8 @@ class Mux:
                 thread_id = thread["id"]
                 self.thread_providers[thread_id] = provider
                 model = pending.metadata.get("model")
+                if model not in VIRTUAL_MODELS:
+                    model = result.get("model")
                 if provider == kimi.PROVIDER and model in OPENROUTER_MODELS:
                     self.thread_models[thread_id] = model
                 if provider == CLAUDE_PROVIDER and self.claude:
@@ -307,7 +309,7 @@ class Mux:
                             raise
             return False
         if pending.method in {"thread/read", "thread/resume"} and isinstance(result, dict):
-            return self._record_thread(result.get("thread"))
+            return self._record_thread(result.get("thread"), result.get("model"))
         if pending.method == "thread/list" and isinstance(result, dict):
             data = result.get("data")
             if isinstance(data, list):
@@ -325,18 +327,20 @@ class Mux:
                 return changed
         return False
 
-    def _record_thread(self, thread: object) -> bool:
+    def _record_thread(self, thread: object, model_hint: object = None) -> bool:
         if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
             return False
         thread_id = thread["id"]
         provider = thread.get("modelProvider")
         model = thread.get("model")
+        if not isinstance(model, str):
+            model = model_hint
         if provider in {OPENAI_PROVIDER, kimi.PROVIDER, CLAUDE_PROVIDER}:
             self.thread_providers[thread_id] = provider
             if provider == kimi.PROVIDER:
                 if model in OPENROUTER_MODELS:
                     self.thread_models[thread_id] = model
-                else:
+                elif isinstance(model, str):
                     self.thread_models.pop(thread_id, None)
         elif model in OPENROUTER_MODELS:
             self.thread_providers[thread_id] = kimi.PROVIDER
