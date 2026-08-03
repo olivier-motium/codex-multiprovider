@@ -19,7 +19,7 @@ The `luna-orchestrator` skill is outside the bridge process. When orchestration 
 
 The `outcome-driven-delivery` skill is the delivery contract that Luna loads before dispatch. It keeps one request in one delivery and pull request, limits ordinary validation to the smallest direct existing check, permits only a requested or consequence-required review, and forbids process packets and goal-continuation work. It is source-distributed but not installer-owned, so an existing canonical global copy remains untouched.
 
-Bridge-owned durable state contains configuration, exact-executable capability receipts, Claude task bindings, and the private account registry. It does not contain prompts, completions, provider bodies, credentials, or raw account identifiers. Normal Claude tasks deliberately use the native Claude Code session store for continuity; the bridge keeps only its opaque session id. The adviser disables native session persistence.
+Bridge-owned durable state contains configuration, including the OpenRouter API key in the owner-only mode-0600 config file, exact-executable capability receipts, Claude task bindings, and the private account registry. Public views expose only bounded credential status, never the key. Normal Claude tasks deliberately use the native Claude Code session store for continuity; the bridge keeps only its opaque session id. The adviser disables native session persistence.
 
 The Fable adviser is intentionally separate from normal Claude tasks. It opens one direct, nonpersistent, read-only provider stream at `claude-fable-5` and max effort, then continues that same stream until the final `FABLE_VERDICT` line is complete.
 

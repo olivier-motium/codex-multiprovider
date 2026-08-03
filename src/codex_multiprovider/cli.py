@@ -12,8 +12,7 @@ from .accounts.registry import Registry, RegistryError
 from .adviser.fable import FableError
 from .adviser.fable import run as run_fable
 from .config import Config
-from .credentials import migrate_openrouter_to_keychain
-from .keychain import KeychainError, delete_openrouter_credential
+from .credentials import import_openrouter_credential
 from .lifecycle.macos import LifecycleError, acceptance, doctor, install, uninstall
 from .security import SecurityError
 
@@ -43,8 +42,7 @@ def parser() -> argparse.ArgumentParser:
     credential_commands = credentials.add_subparsers(
         dest="credentials_command", required=True
     )
-    credential_commands.add_parser("migrate-openrouter-to-keychain")
-    credential_commands.add_parser("clear-openrouter-keychain")
+    credential_commands.add_parser("import-openrouter")
 
     adviser = commands.add_parser("adviser")
     adviser_commands = adviser.add_subparsers(dest="adviser_command", required=True)
@@ -93,7 +91,6 @@ def main(argv: list[str] | None = None) -> int:
         ContinuityError,
         FableError,
         LifecycleError,
-        KeychainError,
         RegistryError,
         SecurityError,
         OSError,
@@ -126,10 +123,8 @@ def dispatch(args: argparse.Namespace) -> Any:
     if args.command == "acceptance":
         return acceptance(args.provider)
     if args.command == "credentials":
-        if args.credentials_command == "migrate-openrouter-to-keychain":
-            return migrate_openrouter_to_keychain(Config.load())
-        if args.credentials_command == "clear-openrouter-keychain":
-            return {"deleted": delete_openrouter_credential()}
+        if args.credentials_command == "import-openrouter":
+            return import_openrouter_credential(Config.load())
         raise ValueError("unknown credentials command")
     if args.command == "adviser":
         config = Config.load()

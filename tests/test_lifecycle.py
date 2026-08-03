@@ -474,10 +474,10 @@ def test_kimi_acceptance_executes_but_never_returns_credential(
     _prepare_install(tmp_path, monkeypatch)
     Config(
         real_codex=str(_fake_codex(tmp_path)),
-        openrouter_credential_command="/usr/bin/printf synthetic-secret",
+        openrouter_api_key="synthetic-secret",
     ).save()
     macos.install(install_node=False)
     report = macos.acceptance("kimi")
     assert report["passed"] is True
-    assert report["checks"]["openrouter_credential"]["detail"] == "credential command succeeded"
+    assert report["checks"]["openrouter_credential"]["detail"] == "auth helper succeeded"
     assert "synthetic-secret" not in json.dumps(report)

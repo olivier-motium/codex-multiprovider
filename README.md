@@ -15,7 +15,7 @@ Use Kimi K3, DeepSeek V4 Flash, and Claude inside Codex. Add exact-exhaustion ac
 - **A wider solution search without novelty theatre.** Invoke Entropy to run mechanically blind, semantically distinct lanes, then converge through one frozen evaluator and real-world evidence.
 - **A clean Codex ↔ ChatGPT Pro handoff.** Start or resume a Pro browser conversation and leave a small private checkpoint for the next Codex session instead of carrying a transcript through the repository.
 
-The bridge attaches through Codex's external CLI path. It does not modify the signed application bundle. Provider credentials stay in their native stores or come from a command you choose. On macOS, OpenRouter credentials can be migrated explicitly into the user's login Keychain for silent use across Codex and broker restarts; the secret is never written to config, logs, receipts, or command arguments.
+The bridge attaches through Codex's external CLI path. It does not modify the signed application bundle. The OpenRouter API key is stored in the owner-only mode-0600 bridge configuration; diagnostics and other public responses expose only bounded status.
 
 This project is not affiliated with or endorsed by OpenAI, Anthropic, Moonshot AI, or OpenRouter. Product names are used only to describe interoperability.
 
@@ -67,20 +67,20 @@ launchctl unsetenv CODEX_CLI_PATH
 ```bash
 source .venv/bin/activate
 codex-multiprovider config set real-codex /absolute/path/to/codex
-codex-multiprovider config set openrouter-credential-command "op read op://vault/item/credential"
+codex-multiprovider config set openrouter-api-key "$OPENROUTER_API_KEY"
 codex-multiprovider config set claude-cli /absolute/path/to/claude
 codex-multiprovider config set claude-config-dir /absolute/path/to/claude-profile
 codex-multiprovider doctor
 ```
 
-The 1Password example is optional. Any command that prints only the credential to stdout can be used. Commands backed by desktop-app authorization may prompt again after their process or authorization cache restarts. To make OpenRouter startup silent across restarts, perform one explicit migration into the current user's macOS login Keychain:
+The API key is stored in the owner-only mode-0600 configuration file. If the key is currently available through a command instead, use the optional one-time import path:
 
 ```bash
-codex-multiprovider install
-codex-multiprovider credentials migrate-openrouter-to-keychain
+codex-multiprovider config set openrouter-credential-command "op read op://vault/item/credential"
+codex-multiprovider credentials import-openrouter
 ```
 
-The migration reads the currently configured command once, passes the credential to the Security framework entirely in memory, verifies the Keychain round trip, and then points the bridge at its installed Keychain helper. It does not put the credential in a file, shell argument, config value, or diagnostic. Remove the owned item explicitly with `codex-multiprovider credentials clear-openrouter-keychain`.
+The import reads the command once, stores the returned key in `config.json`, and clears the command. CLI, doctor, and acceptance output expose only configured/unavailable status; they never print the key.
 
 ## Adviser
 

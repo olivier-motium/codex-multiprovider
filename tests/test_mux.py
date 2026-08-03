@@ -48,9 +48,9 @@ class BrokenProjectingClaude(ProjectingClaude):
         raise SecurityError(f"synthetic projection failure for {thread['id']}")
 
 
-def _mux(*, verified: bool = True, credential: str | None = "credential-command") -> Mux:
+def _mux(*, verified: bool = True, api_key: str | None = "synthetic-api-key") -> Mux:
     mux = Mux.__new__(Mux)
-    mux.config = Config(real_codex="/bin/true", openrouter_credential_command=credential)
+    mux.config = Config(real_codex="/bin/true", openrouter_api_key=api_key)
     mux.ledger = RequestLedger()
     mux.thread_providers = {}
     mux.thread_models = {}
@@ -239,13 +239,13 @@ def test_virtual_provider_fails_closed_without_protocol_receipt() -> None:
     assert "doctor validates" in mux.parent.values[-1]["error"]["message"]
 
 
-def test_kimi_fails_closed_without_credential_command() -> None:
-    mux = _mux(verified=True, credential=None)
+def test_kimi_fails_closed_without_api_key() -> None:
+    mux = _mux(verified=True, api_key=None)
     mux._parent_frame(
         encode_frame({"id": "start", "method": "thread/start", "params": {"model": KIMI_MODEL}})
     )
     assert mux.core.values == []
-    assert "credential command" in mux.parent.values[-1]["error"]["message"]
+    assert "API key" in mux.parent.values[-1]["error"]["message"]
 
 
 def test_bound_claude_turn_fails_cleanly_when_runtime_is_unavailable() -> None:

@@ -72,7 +72,7 @@ class Mux:
     def _kimi_ready(self) -> bool:
         helper = install_root() / "openrouter-auth"
         return bool(
-            self.config.openrouter_credential_command
+            self.config.openrouter_api_key
             and helper.is_file()
             and os.access(helper, os.X_OK)
         )
@@ -172,8 +172,8 @@ class Mux:
                     self.parent.send(
                         _rpc_error(
                             request_id,
-                            "OpenRouter models are unavailable until an OpenRouter credential "
-                            "command is configured.",
+                            "OpenRouter models are unavailable until an OpenRouter API key "
+                            "is configured.",
                         )
                     )
                     return

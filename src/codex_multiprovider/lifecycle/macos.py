@@ -89,12 +89,6 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         _launcher_script("codex_multiprovider.credential"),
         mode=0o700,
     )
-    keychain_helper = root / "openrouter-keychain"
-    atomic_write(
-        keychain_helper,
-        _launcher_script("codex_multiprovider.keychain"),
-        mode=0o700,
-    )
     cli_path = root / "codex-multiprovider"
     atomic_write(cli_path, _launcher_script("codex_multiprovider.cli"), mode=0o700)
 
@@ -171,13 +165,15 @@ def doctor() -> dict[str, Any]:
     check("codex_protocol", receipt_ok, receipt_detail)
     auth_helper = install_root() / "openrouter-auth"
     openrouter_ready = bool(
-        config.openrouter_credential_command
+        config.openrouter_api_key
         and _launcher_ready(auth_helper, "codex_multiprovider.credential")
     )
     openrouter_detail = (
-        "credential command and core auth helper configured"
+        "OpenRouter API key and auth helper configured"
         if openrouter_ready
         else "core auth helper unavailable"
+        if config.openrouter_api_key
+        else "credential command is ready for one-time import"
         if config.openrouter_credential_command
         else "not configured"
     )
@@ -569,7 +565,7 @@ def acceptance(provider: str) -> dict[str, Any]:
                 )
         checks["openrouter_credential"] = {
             "ok": credential_ok,
-            "detail": "credential command succeeded" if credential_ok else "credential unavailable",
+            "detail": "auth helper succeeded" if credential_ok else "credential unavailable",
         }
         required.add("openrouter_credential")
     passed = all(checks[name]["ok"] for name in required)
