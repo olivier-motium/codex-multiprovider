@@ -23,7 +23,7 @@ See [the architecture](docs/architecture.md), [account-continuity contract](docs
 
 ## Status
 
-This repository is the `0.1.0` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
+This repository is the `0.1.1` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
 
 Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental for sensitive work until you have exercised it in your own environment.
 

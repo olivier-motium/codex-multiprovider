@@ -2,6 +2,10 @@
 
 All notable changes are documented here. The project follows Semantic Versioning after its first public release.
 
+## 0.1.1 - 2026-08-03
+
+- Sync the bundled outcome-driven delivery skill to the current canonical outcome-scoped approval contract.
+
 ## 0.1.0 - 2026-08-03
 
 - Add signed-core-preserving Kimi K3 routing through OpenRouter.

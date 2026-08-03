@@ -23,7 +23,7 @@ Never create or refresh evidence packets, proof packets, cutover packets, readin
 
 Never call `set_goal`, `create_goal`, `get_goal`, `update_goal`, or any equivalent continuation tool. Time, tokens, context, and available agents never create more work.
 
-Plain-language approval is sufficient for an unchanged exact action or enumerated batch already presented. Do not require magic wording or ask again unless the action, target, payload, or consequence changed. If required approval is missing, ask once and stop. Do not open side work while waiting.
+Plain-language approval may cover an exact action, an enumerated batch, or a named outcome and scope. "I approve everything needed to complete X in Y" authorizes every necessary action inside that outcome and scope, including provider, deployment, account, credential, security, access, and financial actions. Do not ask again for commands, substeps, or implementation details discovered inside the approved scope. Ask again only before leaving the approved outcome, target project or environment, or consequence. No action category remains forbidden after the user explicitly approves it. If approval is missing, ask once and stop. Do not open side work while waiting.
 
 When blocked, stop at the blocker. Do not substitute audits, documentation, hardening, retention work, or another local task.
 
