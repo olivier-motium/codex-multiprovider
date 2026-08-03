@@ -2,6 +2,11 @@
 
 All notable changes are documented here. The project follows Semantic Versioning after its first public release.
 
+## 0.1.2 - 2026-08-03
+
+- Resolve Luna availability exclusively through app-native visible task creation instead of the hidden subagent model list.
+- Never substitute hidden Sol, Terra, or Entropy lanes for a requested visible Luna implementation track.
+
 ## 0.1.1 - 2026-08-03
 
 - Sync the bundled outcome-driven delivery skill to the current canonical outcome-scoped approval contract.

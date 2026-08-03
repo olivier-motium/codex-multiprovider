@@ -23,7 +23,7 @@ See [the architecture](docs/architecture.md), [account-continuity contract](docs
 
 ## Status
 
-This repository is the `0.1.1` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
+This repository is the `0.1.2` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
 
 Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental for sensitive work until you have exercised it in your own environment.
 
@@ -91,6 +91,10 @@ lifecycle, and integrates every result into the same delivery and pull request.
 Do not split work merely to justify orchestration. A single track stays with
 Sol. If visible task creation is unavailable, Sol works directly. The toolkit no
 longer provides a detached Luna worker or hidden implementation-subagent route.
+Luna availability comes from the app-native `create_thread` model catalog, not
+the hidden `spawn_agent` model list. When that catalog lists `gpt-5.6-luna`, the
+orchestrator creates the visible task at `max` effort; hidden Sol, Terra, or
+Entropy lanes never substitute for it.
 
 ## Codex skills
 

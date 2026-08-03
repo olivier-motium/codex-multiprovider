@@ -51,6 +51,13 @@ explicitly asks for orchestration, use the installed `$luna-orchestrator` skill.
 Sol owns the outcome and integration; visible Luna Max tasks own non-overlapping
 tracks. Never use detached or hidden workers for implementation.
 
+Determine Luna availability only from the app-native visible task-creation
+surface and the destination host's `create_thread` model catalog. The hidden
+`spawn_agent` or collaboration model list is unrelated. When
+`gpt-5.6-luna` is listed, create that visible task at `max` effort. Never
+substitute hidden Sol or Terra lanes for Luna; only an actual app-native absence
+or failed Luna creation call activates direct Sol implementation.
+
 For ordinary development, run the smallest existing check that directly
 executes the changed behavior. The release workflow owns its declared build and
 compatibility checks; this file creates no additional testing floor.

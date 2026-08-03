@@ -29,11 +29,19 @@ When orchestration applies and the active Codex surface can create visible tasks
 5. After terminal handback, Sol inspects the exact diff and direct check, resolves
    integration conflicts, and owns the final result.
 
+Resolve Luna availability only from the app-native visible `create_thread`
+model catalog on the destination host. The hidden `spawn_agent` or collaboration
+model list is a different surface and is never evidence that visible Luna is
+unavailable. If `gpt-5.6-luna` is listed, create the visible task with that exact
+model and `max` effort. Treat Luna as unavailable only when it is absent from
+that app-native catalog or an actual visible Luna creation call fails.
+
 Do not use detached workers, raw `codex exec`, hidden implementation subagents,
 continuous polling, supervision agents, goal-continuation tools, or extra reviews
 to recreate this pattern. Hidden subagents remain suitable only for short
-read-only research or an explicitly requested review. If visible task creation
-or Luna is unavailable, Sol implements directly.
+read-only research or an explicitly requested review; they never substitute for
+a requested Luna implementation track. If an app-native visible Luna task is
+actually unavailable or its creation fails, Sol implements directly.
 
 Task creation never expands filesystem, provider, credential, approval, GitHub,
 or external-action authority. A worker stops at the same authority boundary as
