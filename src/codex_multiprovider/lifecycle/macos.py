@@ -266,7 +266,13 @@ def _desktop_runtime_ready(real_codex: Path) -> tuple[bool, str]:
     )
     if app_name is None:
         return False, "desktop application bundle was not identified"
-    app_executable = str(Path("/Applications") / app_name / "Contents" / "MacOS" / app_name.removesuffix(".app"))
+    app_executable = str(
+        Path("/Applications")
+        / app_name
+        / "Contents"
+        / "MacOS"
+        / app_name.removesuffix(".app")
+    )
     try:
         result = subprocess.run(
             ["/bin/ps", "-axo", "pid=,ppid=,command="],

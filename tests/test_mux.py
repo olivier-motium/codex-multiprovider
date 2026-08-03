@@ -62,7 +62,7 @@ def _mux(*, verified: bool = True, api_key: str | None = "synthetic-api-key") ->
     mux.parent = Capture()
     mux.core = Capture()
     mux.claude = ProjectingClaude()
-    mux._kimi_ready = lambda: credential is not None
+    mux._kimi_ready = lambda: api_key is not None
     return mux
 
 
@@ -99,7 +99,7 @@ def test_catalog_projection_is_gated_by_exact_executable_receipt() -> None:
 
 
 def test_catalog_projects_no_virtual_rows_when_no_provider_is_ready() -> None:
-    mux = _mux(credential=None)
+    mux = _mux(api_key=None)
     mux.claude = None
     mux.ledger.put("models", "model/list")
     response = {"id": "models", "result": {"data": []}}

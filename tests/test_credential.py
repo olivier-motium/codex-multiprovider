@@ -40,7 +40,7 @@ def test_openrouter_key_is_private_redacted_and_read_directly(
 
 
 def test_core_auth_helper_rejects_unknown_operations(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["put"]) == 2
+    assert credential_main(["put"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "expects exactly" in captured.err
