@@ -13,7 +13,6 @@ from codex_multiprovider.catalog import (
     project_catalog,
 )
 from codex_multiprovider.protocol import (
-    MAX_FRAME_BYTES,
     LockedWriter,
     ProtocolError,
     RequestLedger,
@@ -48,11 +47,9 @@ def test_protocol_rejects_non_object_frames(raw: bytes) -> None:
         decode_frame(raw)
 
 
-def test_protocol_rejects_oversize_frames() -> None:
-    with pytest.raises(ProtocolError, match="4 MiB"):
-        decode_frame(b"x" * (MAX_FRAME_BYTES + 1))
-    with pytest.raises(ProtocolError, match="4 MiB"):
-        encode_frame({"value": "x" * MAX_FRAME_BYTES})
+def test_protocol_preserves_large_native_frames() -> None:
+    value = {"value": "x" * (5 * 1024 * 1024)}
+    assert decode_frame(encode_frame(value)) == value
 
 
 def test_request_ledger_distinguishes_json_rpc_id_types() -> None:
