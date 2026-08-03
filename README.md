@@ -2,33 +2,32 @@
 
 Use Kimi K3 and Claude inside Codex. Add exact-exhaustion account switching, Fable 5 Max review, and private ChatGPT Pro handoffs without modifying the signed app.
 
-`codex-multiprovider` is an unofficial, macOS-first toolkit. Provider routing and verified account handoff stay local. Its four Codex skills add bounded parallel investigation, an evidence-based wider search protocol, a default Luna Max implementation lane, and a small private checkpoint between the browser and Codex.
+`codex-multiprovider` is an unofficial, macOS-first toolkit. Provider routing and verified account handoff stay local. Its five Codex skills add outcome-driven delivery, bounded parallel investigation, a wider search protocol, visible Luna Max task orchestration, and a small private checkpoint between the browser and Codex.
 
 ## What it gives you
 
 - **More models in the Codex picker.** Use Kimi K3 through OpenRouter or Claude Sonnet, Opus, and Fable through your local Claude Code runtime. Stock OpenAI models continue through the signed Codex core.
 - **Account continuity at actual exhaustion.** Once OpenAI reports that the active account's weekly allowance is 100% used, the watcher can consume one explicitly enabled banked reset or switch to another pre-registered account you control. It does nothing while capacity remains.
 - **A hard-to-please second opinion.** Run an exact Fable 5 Max adviser with read-only tools, max effort, no session persistence, and a required final verdict.
-- **A bounded implementation lane.** When a Sol root delegates a non-trivial implementation slice, use the configured Luna Max worker with an explicit file and proof boundary.
+- **Outcome-driven delivery.** Ship one requested outcome as one delivery and one pull request, using only the checks, review, and orchestration that materially serve it.
+- **Visible Luna implementation tasks.** When work already has independent tracks, one Sol task creates visible Luna Max tasks with exact ownership and integrates their results into one delivery.
 - **Parallel evidence when it earns its keep.** Explicitly invoke Heavy to split a question into distinct evidence lanes while one root agent owns judgment and stops when the evidence converges.
 - **A wider solution search without novelty theatre.** Invoke Entropy to run mechanically blind, semantically distinct lanes, then converge through one frozen evaluator and real-world evidence.
 - **A clean Codex ↔ ChatGPT Pro handoff.** Start or resume a Pro browser conversation and leave a small private checkpoint for the next Codex session instead of carrying a transcript through the repository.
 
 The bridge attaches through Codex's external CLI path. It does not modify the signed application bundle. Provider credentials stay in their native stores or come from a command you choose, and returned secrets are never persisted.
 
-The Luna worker uses only the configured `real_codex` executable. It validates the inherited Codex `auth.json` metadata, then gives the child a mode-0700 temporary `CODEX_HOME` containing only an `auth.json` symlink; it does not copy or parse auth bytes. Project and host instructions are deliberately not auto-injected, including `AGENTS.md` and resident skills. The parent prompt must carry the relevant constraints.
-
 This project is not affiliated with or endorsed by OpenAI, Anthropic, Moonshot AI, or OpenRouter. Product names are used only to describe interoperability.
 
-See [the architecture](docs/architecture.md), [account-continuity contract](docs/account-continuity.md), [Luna worker contract](skills/luna-worker/SKILL.md), [Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), [Pro browser skill contract](docs/chatgpt-pro-browser.md), and [release proof boundaries](RELEASE_READINESS.md).
+See [the architecture](docs/architecture.md), [account-continuity contract](docs/account-continuity.md), [outcome-driven delivery contract](skills/outcome-driven-delivery/SKILL.md), [Luna orchestration contract](skills/luna-orchestrator/SKILL.md), [Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), and [Pro browser skill contract](docs/chatgpt-pro-browser.md).
 
 ## Status
 
-This repository is a `0.1.0` alpha release candidate. Provider routing is the primary release surface. Account continuity is included as a separately gated preview; installation never arms or starts it.
+This repository is the `0.1.0` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
 
-Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental until you complete the supervised gate in `RELEASE_READINESS.md`.
+Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental for sensitive work until you have exercised it in your own environment.
 
-The bundled Luna, Heavy, Entropy, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links Luna into Codex as the default for bounded non-trivial implementation slices delegated by a Sol root. Heavy remains an explicit coordination method, not a model router or a claim of multi-model confidence. Entropy engineers distinct search lanes but never claims statistical independence or substitutes model confidence for evidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
+The bundled outcome-driven delivery, Luna orchestrator, Heavy, Entropy, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links only the Luna orchestrator into Codex, preserving any separately owned global delivery skill. Luna loads the delivery skill first and activates only for an explicit orchestration request or multiple already-independent implementation tracks; otherwise Sol works directly. Heavy remains an explicit read-only coordination method, not a model router or a claim of multi-model confidence. Entropy engineers distinct search lanes but never claims statistical independence or substitutes model confidence for evidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
 
 ## Install
 
@@ -42,8 +41,8 @@ python3 -m venv .venv
 ```
 
 The installer prints the `CODEX_CLI_PATH` value to configure, plus a stable
-`worker_cli_path` that does not depend on an activated virtual environment. It
-also installs the Luna skill as an owned link under the active Codex home. It
+`cli_path` that does not depend on an activated virtual environment. It also
+installs the Luna orchestrator skill as an owned link under the active Codex home. It
 does not alter the signed application bundle or change accounts.
 
 To expose that wrapper to Codex Desktop for the current macOS login session, use the exact path printed by `install`, then fully quit and reopen ChatGPT/Codex:
@@ -80,73 +79,30 @@ codex-multiprovider adviser fable --prompt-file review.md
 
 Use the adviser when you want an independent release, architecture, or code review that is explicitly biased against unnecessary abstraction and dead code. It invokes the exact `claude-fable-5` model at max effort, permits only read-only inspection tools, disables persistence, and continues until `FABLE_VERDICT` is complete.
 
-## Luna Max worker
+## Visible Luna Max orchestration
 
-For a bounded non-trivial implementation slice delegated by a Sol root, route the work through Luna Max. It is the default implementation subagent whenever delegation is useful and the slice does not still require architectural judgment:
+Use `$luna-orchestrator` when you explicitly want orchestration or when the
+requested outcome already contains at least two implementation tracks that can
+run concurrently without sharing unfinished files. One Sol task owns the
+outcome, dependencies, approvals, and final integration. It creates one visible
+`gpt-5.6-luna` task at max effort per track, waits through the app's task
+lifecycle, and integrates every result into the same delivery and pull request.
 
-```bash
-prompt_file="$(mktemp /private/tmp/codex-luna-prompt.XXXXXX)"
-printf '%s\n' 'bounded outcome, allowed files, checks, and stop line' >"$prompt_file"
-chmod 600 "$prompt_file"
-trap 'rm -f -- "$prompt_file"' EXIT
-"$HOME/.codex-multiprovider/install/codex-multiprovider" worker luna \
-  start --cwd "$PWD" --prompt-file "$prompt_file"
-rm -f -- "$prompt_file"
-
-# Re-read the durable handback at any later checkpoint.
-"$HOME/.codex-multiprovider/install/codex-multiprovider" --json \
-  worker luna status --cwd "$PWD"
-```
-
-The prompt must state the outcome, exact allowed files, relevant constraints,
-checks, and stop line. Use the absolute `worker_cli_path` returned by install,
-never raw `codex exec`. The Sol root retains judgment and authority; it must
-inspect the diff and proof before claiming success. Pass the clean worktree root
-as `--cwd`; the launcher rejects private prompt files resolving inside that
-directory.
-
-Project and host instructions are deliberately not auto-injected. The parent prompt carries the relevant constraints, which keeps the worker's scope explicit and reviewable. Rerun strict-config checks and a live canary after Codex upgrades because this route depends on the installed Codex behavior and model/config surface.
-
-`start` transfers the prompt and inherited worktree lock to a detached local
-supervisor before returning. The initiating shell, PTY, tool cell, or runner may
-then exit without terminating Luna. The canonical worktree path is the durable
-handle: use `status --cwd` at useful checkpoints and `cancel --cwd` only for an
-explicit stop. There is no worker-runtime timeout, so elapsed time and silence
-never become failure. Do not launch a duplicate or edit Luna-owned files while
-status is `starting`, `running`, or `orphaned`, or while a cancel request is
-pending; read-only inspection is allowed.
-
-Private atomic status records distinguish `succeeded`, `failed`, `cancelled`,
-and `interrupted`. A kernel lock admits exactly one generation for a worktree,
-and cancellation is bound to that generation so it cannot cross into a newer
-job. `status` reconciles owner loss against a fresh lock-protected read. If the
-detached supervisor is lost while its committed process-group witness still
-holds the owner lock, the job is reported as `orphaned`; verified `cancel`
-terminates that exact group even if the primary worker already exited. Otherwise
-the job becomes `interrupted`, and Sol inspects the preserved diff before
-deciding whether a remaining-delta retry has material value.
-
-Divide checks into Luna worker-safe checks and Sol-owned host-only proof or
-separately authorized provider/device checks. Do not ask the sandboxed worker to
-prove inaccessible localhost databases, providers, emulators, deployments, or
-similar host/device behavior. Explicit cancellation is observed by the detached
-supervisor, which sends `SIGTERM` to the verified primary worker, then sends
-`SIGKILL` to its witness-anchored process group after the worker exits or a
-one-second grace window elapses. It reaps the direct child and removes the
-temporary authentication home. Catchable signals delivered to the detached
-supervisor follow the same controlled cleanup path. The job record persists no
-prompt or worker output; the worktree diff and terminal status are the handback.
-This launcher does not claim protection against same-user malware or recovery
-from damage already written by a worker before an explicit cancellation.
+Do not split work merely to justify orchestration. A single track stays with
+Sol. If visible task creation is unavailable, Sol works directly. The toolkit no
+longer provides a detached Luna worker or hidden implementation-subagent route.
 
 ## Codex skills
 
-`codex-multiprovider install` installs the Luna skill without overwriting an
+`codex-multiprovider install` installs the Luna orchestrator skill without overwriting an
 existing path. From a repository checkout or unpacked source distribution, link
-the optional Heavy, Entropy, and ChatGPT Pro skills explicitly:
+the delivery, Heavy, Entropy, and ChatGPT Pro skills explicitly when they are not
+already present:
 
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+ln -s "$PWD/skills/outcome-driven-delivery" \
+  "${CODEX_HOME:-$HOME/.codex}/skills/outcome-driven-delivery"
 ln -s "$PWD/skills/heavy" \
   "${CODEX_HOME:-$HOME/.codex}/skills/heavy"
 ln -s "$PWD/skills/entropy" \
@@ -157,7 +113,7 @@ ln -s "$PWD/skills/chatgpt-pro-browser" \
 
 Restart Codex after adding a skill. If its destination exists, the link command fails instead of replacing it.
 
-Invoke `$heavy` only when distinct evidence lanes can improve the answer. It keeps synthesis with one root agent, prefers read-only workers, and does not expand the task's write or external-action authority. Invoke `$entropy` when a consequential problem needs decorrelated hypotheses before evidence-based convergence; it freezes the evaluator, evidence packet, data routes, and merge rules before generation. The Pro skill requires Codex's supported Computer Use skill and an already-authenticated ChatGPT browser session. See [the Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), and [Pro browser contract](docs/chatgpt-pro-browser.md).
+Invoke `$outcome-driven-delivery` for every substantive build, fix, ship, finish, or delivery request. The Luna orchestrator loads it before dispatch and cannot add milestones, reviews, checks, packets, or pull requests. Invoke `$heavy` only when distinct evidence lanes can improve the answer. It keeps synthesis with one root agent, uses read-only workers, and does not expand the task's write or external-action authority. Invoke `$entropy` when a consequential problem needs genuinely different hypotheses before evidence-based convergence; it freezes the evaluator, shared inputs, data routes, and merge rules before generation. The Pro skill requires Codex's supported Computer Use skill and an already-authenticated ChatGPT browser session. See [the outcome-driven delivery contract](skills/outcome-driven-delivery/SKILL.md), [Heavy contract](skills/heavy/SKILL.md), [Entropy contract](skills/entropy/SKILL.md), and [Pro browser contract](docs/chatgpt-pro-browser.md).
 
 ## Account continuity
 

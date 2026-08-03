@@ -27,3 +27,8 @@ def test_restart_desktop_requires_an_explicit_flag() -> None:
     active = parser().parse_args(["accounts", "watch", "--once", "--restart-desktop"])
     assert passive.restart_desktop is False
     assert active.restart_desktop is True
+
+
+def test_detached_luna_worker_command_is_not_exposed() -> None:
+    with pytest.raises(SystemExit):
+        parser().parse_args(["worker", "luna", "status", "--cwd", "."])

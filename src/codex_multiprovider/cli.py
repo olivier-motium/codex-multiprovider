@@ -13,9 +13,6 @@ from .adviser.fable import FableError
 from .adviser.fable import run as run_fable
 from .config import Config
 from .lifecycle.macos import LifecycleError, acceptance, doctor, install, uninstall
-from .luna_worker import cancel as cancel_luna_worker
-from .luna_worker import start as start_luna_worker
-from .luna_worker import status as luna_worker_status
 from .security import SecurityError
 
 
@@ -47,17 +44,6 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--prompt")
     source.add_argument("--prompt-file", type=Path)
     fable.add_argument("--cwd", type=Path, default=Path.cwd())
-
-    worker = commands.add_parser("worker")
-    worker_commands = worker.add_subparsers(dest="worker_command", required=True)
-    luna = worker_commands.add_parser("luna")
-    luna_commands = luna.add_subparsers(dest="luna_command", required=True)
-    luna_start = luna_commands.add_parser("start")
-    luna_start.add_argument("--cwd", type=Path, required=True)
-    luna_start.add_argument("--prompt-file", type=Path, required=True)
-    for command in ("status", "cancel"):
-        luna_command = luna_commands.add_parser(command)
-        luna_command.add_argument("--cwd", type=Path, required=True)
 
     accounts = commands.add_parser("accounts")
     account_commands = accounts.add_subparsers(dest="accounts_command", required=True)
@@ -142,14 +128,6 @@ def dispatch(args: argparse.Namespace) -> Any:
             claude_config_dir=config.claude_config_dir,
             cwd=args.cwd.resolve(strict=True),
         ).public()
-    if args.command == "worker" and args.worker_command == "luna":
-        if args.luna_command == "start":
-            return start_luna_worker(cwd=args.cwd, prompt_file=args.prompt_file)
-        if args.luna_command == "status":
-            return luna_worker_status(cwd=args.cwd)
-        if args.luna_command == "cancel":
-            return cancel_luna_worker(cwd=args.cwd)
-        raise ValueError("unknown Luna worker command")
     if args.command == "accounts":
         return account_dispatch(args)
     raise ValueError("unknown command")
