@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-multiprovider"
-version = "0.1.2"
-description = "Run Kimi, DeepSeek, and Claude from Codex with visible Luna orchestration, account continuity, and Pro handoffs"
+version = "0.1.3"
+description = "Run Kimi, DeepSeek, and Claude from Codex with visible Luna and native Opus orchestration, account continuity, and Pro handoffs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -34,6 +34,10 @@ codex_multiprovider = ["worker/*.mjs", "worker/package.json", "worker/package-lo
 "share/codex-multiprovider/skills/luna-orchestrator" = ["skills/luna-orchestrator/SKILL.md"]
 "share/codex-multiprovider/skills/luna-orchestrator/agents" = [
   "skills/luna-orchestrator/agents/openai.yaml",
+]
+"share/codex-multiprovider/skills/opus-orchestrator" = ["skills/opus-orchestrator/SKILL.md"]
+"share/codex-multiprovider/skills/opus-orchestrator/agents" = [
+  "skills/opus-orchestrator/agents/openai.yaml",
 ]
 "share/codex-multiprovider/skills/outcome-driven-delivery" = [
   "skills/outcome-driven-delivery/SKILL.md",

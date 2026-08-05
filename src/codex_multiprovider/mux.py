@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
 from .providers import kimi
 from .providers.claude import PROVIDER as CLAUDE_PROVIDER
 from .providers.claude import ClaudeError, ClaudeRuntime, normalize_start
+from .providers.claude_route import AIAccountsClaudeRoute, ClaudeRouteError
 from .security import SecurityError
 
 OPENAI_PROVIDER = "openai"
@@ -53,7 +55,18 @@ class Mux:
         self.claude = self._claude_runtime()
 
     def _claude_runtime(self) -> ClaudeRuntime | None:
-        if not self.config.claude_cli or not self.config.claude_config_dir:
+        route: AIAccountsClaudeRoute | None = None
+        route_command = os.environ.get("CODEX_MULTIPROVIDER_AI_ACCOUNT") or shutil.which(
+            "ai-account"
+        )
+        if route_command:
+            try:
+                route = AIAccountsClaudeRoute.discover()
+            except (ClaudeRouteError, OSError):
+                # Never silently downgrade a managed installation to the
+                # ambient Claude profile when its account route fails closed.
+                return None
+        if route is None and (not self.config.claude_cli or not self.config.claude_config_dir):
             return None
         script = runtime_root() / "worker" / "claude_worker.mjs"
         if not script.is_file():
@@ -65,6 +78,7 @@ class Mux:
                 worker_script=script,
                 parent=self.parent,
                 core=self.core,
+                route=route,
             )
         except (OSError, ClaudeError):
             return None
@@ -187,7 +201,7 @@ class Mux:
                     cwd=params.get("cwd"),
                 )
             elif model in CLAUDE_MODELS:
-                if self.claude is None:
+                if self.claude is None or not self.claude.supports(model):
                     self.parent.send(
                         _rpc_error(
                             request_id,
@@ -273,12 +287,16 @@ class Mux:
         result = message.get("result")
         if pending.method == "model/list":
             if not self.protocol_verified:
-                return False
+                self.protocol_verified = verified(self.config.real_codex)
+                if not self.protocol_verified:
+                    return False
             models: list[str] = []
             if self._kimi_ready():
                 models.extend(OPENROUTER_MODELS)
             if self.claude is not None:
-                models.extend(CLAUDE_MODELS)
+                models.extend(
+                    model for model in CLAUDE_MODELS if self.claude.supports(model)
+                )
             return project_catalog(result, tuple(models))
         if pending.method == "config/read":
             return self._project_config(result)

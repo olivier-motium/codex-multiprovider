@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from codex_multiprovider import mux as mux_module
 from codex_multiprovider.catalog import CLAUDE_MODELS, DEEPSEEK_MODEL, KIMI_MODEL
 from codex_multiprovider.config import Config
 from codex_multiprovider.mux import Mux
@@ -33,6 +34,9 @@ class ProjectingClaude:
 
     def handle_ui_response(self, _message: dict[str, Any]) -> bool:
         return False
+
+    def supports(self, model: str) -> bool:
+        return model in CLAUDE_MODELS
 
     def bind_core_thread(self, _thread: dict[str, Any], _model: str, _cwd: str) -> None:
         return None
@@ -129,6 +133,22 @@ def test_catalog_projects_no_virtual_rows_when_no_provider_is_ready() -> None:
     response = {"id": "models", "result": {"data": []}}
     assert mux._child_message(response) is False
     assert response["result"]["data"] == []
+
+
+def test_catalog_latches_a_receipt_repaired_after_mux_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mux = _mux(verified=False)
+    monkeypatch.setattr(mux_module, "verified", lambda _executable: True)
+    mux.ledger.put("models", "model/list")
+    response = {"id": "models", "result": {"data": []}}
+    assert mux._child_message(response) is True
+    assert mux.protocol_verified is True
+    assert {row["model"] for row in response["result"]["data"]} == {
+        KIMI_MODEL,
+        DEEPSEEK_MODEL,
+        *CLAUDE_MODELS,
+    }
 
 
 @pytest.mark.parametrize("model", (KIMI_MODEL, DEEPSEEK_MODEL))

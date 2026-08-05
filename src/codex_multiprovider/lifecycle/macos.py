@@ -14,13 +14,22 @@ from pathlib import Path
 from typing import Any
 
 from ..capability import CapabilityError, probe, verified
+from ..catalog import CLAUDE_MODELS
 from ..config import Config
 from ..paths import install_root, runtime_root, state_root
-from ..security import atomic_json, atomic_write, ensure_private_directory, validate_private_file
+from ..providers.claude_route import AIAccountsClaudeRoute, ClaudeRouteError
+from ..security import (
+    atomic_json,
+    atomic_write,
+    ensure_private_directory,
+    validate_private_file,
+)
 
 CLAUDE_SDK_VERSION = "0.3.220"
-INSTALL_RECEIPT_SCHEMA = 2
-ORCHESTRATOR_SKILL_NAME = "luna-orchestrator"
+INSTALL_RECEIPT_SCHEMA = 3
+ORCHESTRATOR_SKILL_NAMES = ("luna-orchestrator", "opus-orchestrator")
+# Retain the singular name for callers of the pre-schema-3 private helpers.
+ORCHESTRATOR_SKILL_NAME = ORCHESTRATOR_SKILL_NAMES[0]
 LEGACY_LUNA_SKILL_NAME = "luna-worker"
 ORCHESTRATOR_SKILL_FILES = ("SKILL.md", "agents/openai.yaml")
 
@@ -41,33 +50,45 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         probe_home = Path(temporary_home)
         probe_home.chmod(0o700)
         receipt = probe(config.real_codex, codex_home=probe_home)
-    previous_skill_paths = _receipt_skill_paths()
+    previous_receipt = _read_install_receipt_bytes()
+    previous_skill_records = _receipt_skill_records()
     legacy_skill_paths = _legacy_receipt_skill_paths()
     codex_home = _ensure_owned_directory(_codex_home())
     skills_directory = _ensure_owned_directory(codex_home / "skills")
-    skill_link = skills_directory / ORCHESTRATOR_SKILL_NAME
-    skill_target = _orchestrator_skill_target()
-    if skill_link.is_symlink():
-        if (
-            not _symlink_points_to(skill_link, skill_target)
-            or previous_skill_paths != (skill_link, skill_target)
-        ):
-            raise LifecycleError(
-                f"refusing to replace existing {ORCHESTRATOR_SKILL_NAME} skill link: "
-                f"{skill_link}"
-            )
-    elif skill_link.exists():
-        raise LifecycleError(
-            f"refusing to replace existing {ORCHESTRATOR_SKILL_NAME} skill path: {skill_link}"
+    skill_paths = {
+        name: (
+            skills_directory / name,
+            _orchestrator_skill_target(name),
         )
+        for name in ORCHESTRATOR_SKILL_NAMES
+    }
+    previous_by_name = {
+        name: (link, target)
+        for name, link, target in previous_skill_records or ()
+    }
+    for name, (skill_link, skill_target) in skill_paths.items():
+        if skill_link.is_symlink():
+            if (
+                not _symlink_points_to(skill_link, skill_target)
+                or previous_by_name.get(name) != (skill_link, skill_target)
+            ):
+                raise LifecycleError(
+                    f"refusing to replace existing {name} skill link: {skill_link}"
+                )
+        elif skill_link.exists():
+            raise LifecycleError(
+                f"refusing to replace existing {name} skill path: {skill_link}"
+            )
 
+    claude_route_ready, _claude_route_detail = _claude_route_status()
+    claude_worker_required = bool(config.claude_cli or claude_route_ready)
     root = ensure_private_directory(install_root())
     worker_root = ensure_private_directory(runtime_root() / "worker")
     package = importlib.resources.files("codex_multiprovider") / "worker"
     for name in ("package.json", "package-lock.json", "claude_worker.mjs"):
         data = (package / name).read_bytes()
         atomic_write(worker_root / name, data, mode=0o700 if name.endswith(".mjs") else 0o600)
-    if install_node and config.claude_cli:
+    if install_node and claude_worker_required:
         npm = shutil.which("npm")
         if npm is None:
             raise LifecycleError("npm is required to install the pinned Claude worker")
@@ -92,30 +113,37 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
     cli_path = root / "codex-multiprovider"
     atomic_write(cli_path, _launcher_script("codex_multiprovider.cli"), mode=0o700)
 
-    installed_skill = ensure_private_directory(root / "skills" / ORCHESTRATOR_SKILL_NAME)
-    source = _orchestrator_skill_source()
-    for relative in ORCHESTRATOR_SKILL_FILES:
-        destination = installed_skill / relative
-        ensure_private_directory(destination.parent)
-        atomic_write(destination, (source / relative).read_bytes(), mode=0o600)
+    for name in ORCHESTRATOR_SKILL_NAMES:
+        installed_skill = ensure_private_directory(root / "skills" / name)
+        source = _orchestrator_skill_source(name)
+        for relative in ORCHESTRATOR_SKILL_FILES:
+            destination = installed_skill / relative
+            ensure_private_directory(destination.parent)
+            atomic_write(destination, (source / relative).read_bytes(), mode=0o600)
 
-    _write_install_receipt(skill_link, skill_target)
+    new_skill_records = tuple(
+        (name, skill_link, skill_target)
+        for name, (skill_link, skill_target) in skill_paths.items()
+    )
+    _write_install_receipt(new_skill_records)
+    created_skill_links: list[tuple[Path, Path]] = []
     try:
-        if not skill_link.is_symlink():
-            skill_link.symlink_to(skill_target, target_is_directory=True)
+        for _name, (skill_link, skill_target) in skill_paths.items():
+            if not skill_link.is_symlink():
+                skill_link.symlink_to(skill_target, target_is_directory=True)
+                created_skill_links.append((skill_link, skill_target))
     except OSError:
-        if previous_skill_paths is not None:
-            _write_install_receipt(*previous_skill_paths)
-        elif legacy_skill_paths is not None:
-            _write_legacy_install_receipt(*legacy_skill_paths)
-        else:
-            _install_receipt_path().unlink(missing_ok=True)
+        for created_link, created_target in reversed(created_skill_links):
+            if _symlink_points_to(created_link, created_target):
+                created_link.unlink()
+        _restore_install_receipt(previous_receipt)
         raise
 
-    if previous_skill_paths is not None:
-        previous_link, previous_target = previous_skill_paths
-        if (previous_link, previous_target) != (skill_link, skill_target) and _symlink_points_to(
-            previous_link, previous_target
+    for name, previous_link, previous_target in previous_skill_records or ():
+        current_link, current_target = skill_paths.get(name, (None, None))
+        if (
+            (previous_link, previous_target) != (current_link, current_target)
+            and _symlink_points_to(previous_link, previous_target)
         ):
             previous_link.unlink()
     if legacy_skill_paths is not None:
@@ -131,8 +159,13 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         "installed": True,
         "codex_cli_path": str(wrapper),
         "cli_path": str(cli_path),
-        "orchestrator_skill_path": str(skill_link),
-        "worker_ready": _claude_sdk_ready(worker_root) if config.claude_cli else True,
+        "orchestrator_skill_path": str(skill_paths[ORCHESTRATOR_SKILL_NAME][0]),
+        "orchestrator_skill_paths": {
+            name: str(link_target[0]) for name, link_target in skill_paths.items()
+        },
+        "worker_ready": (
+            _claude_sdk_ready(worker_root) if claude_worker_required else True
+        ),
         "codex_user_agent": receipt["user_agent"],
     }
 
@@ -185,9 +218,11 @@ def doctor() -> dict[str, Any]:
         and Path(config.claude_config_dir).is_dir()
     )
     check("claude_paths", claude_paths, "configured" if claude_paths else "not configured")
+    claude_route_ready, claude_route_detail = _claude_route_status()
+    check("claude_route", claude_route_ready, claude_route_detail)
     worker_root = runtime_root() / "worker"
     worker_ready = (worker_root / "claude_worker.mjs").is_file() and (
-        _claude_sdk_ready(worker_root) if config.claude_cli else True
+        _claude_sdk_ready(worker_root) if (claude_paths or claude_route_ready) else True
     )
     check("claude_worker", worker_ready, str(worker_root))
     wrapper = install_root() / "codex-multiprovider-codex"
@@ -219,6 +254,16 @@ def _claude_sdk_ready(worker_root: Path) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     return value.get("version") == CLAUDE_SDK_VERSION
+
+
+def _claude_route_status() -> tuple[bool, str]:
+    try:
+        route = AIAccountsClaudeRoute.discover()
+    except (ClaudeRouteError, OSError):
+        return False, "AI Accounts exact-model launcher unavailable"
+    if not all(route.supports(model) for model in CLAUDE_MODELS):
+        return False, "AI Accounts does not advertise every projected Claude model"
+    return True, "AI Accounts exact-model launcher ready"
 
 
 def _launcher_script(module: str) -> bytes:
@@ -341,25 +386,27 @@ def _ensure_owned_directory(path: Path) -> Path:
     return path
 
 
-def _orchestrator_skill_source() -> Path:
+def _orchestrator_skill_source(skill_name: str = ORCHESTRATOR_SKILL_NAME) -> Path:
+    if skill_name not in ORCHESTRATOR_SKILL_NAMES:
+        raise LifecycleError(f"unknown orchestrator skill: {skill_name}")
     candidates = (
         Path(sys.prefix)
         / "share"
         / "codex-multiprovider"
         / "skills"
-        / ORCHESTRATOR_SKILL_NAME,
-        Path(__file__).resolve().parents[3] / "skills" / ORCHESTRATOR_SKILL_NAME,
+        / skill_name,
+        Path(__file__).resolve().parents[3] / "skills" / skill_name,
     )
     for candidate in candidates:
         if all((candidate / relative).is_file() for relative in ORCHESTRATOR_SKILL_FILES):
             return candidate
-    raise LifecycleError("bundled Luna orchestrator skill files are unavailable")
+    raise LifecycleError(f"bundled {skill_name} skill files are unavailable")
 
 
-def _orchestrator_skill_target() -> Path:
-    return (
-        install_root() / "skills" / ORCHESTRATOR_SKILL_NAME
-    ).expanduser().resolve(strict=False)
+def _orchestrator_skill_target(skill_name: str = ORCHESTRATOR_SKILL_NAME) -> Path:
+    if skill_name not in ORCHESTRATOR_SKILL_NAMES:
+        raise LifecycleError(f"unknown orchestrator skill: {skill_name}")
+    return (install_root() / "skills" / skill_name).expanduser().resolve(strict=False)
 
 
 def _symlink_points_to(link: Path, target: Path) -> bool:
@@ -378,14 +425,26 @@ def _install_receipt_path() -> Path:
     return install_root() / "install-receipt.json"
 
 
-def _write_install_receipt(skill_link: Path, skill_target: Path) -> None:
+def _write_install_receipt(
+    skill_records: tuple[tuple[str, Path, Path], ...] | Path,
+    skill_target: Path | None = None,
+) -> None:
+    if isinstance(skill_records, Path):
+        if skill_target is None:
+            raise TypeError("skill_target is required for a singular skill receipt")
+        skill_records = ((ORCHESTRATOR_SKILL_NAME, skill_records, skill_target),)
     atomic_json(
         _install_receipt_path(),
         {
             "schema": INSTALL_RECEIPT_SCHEMA,
-            "skill_name": ORCHESTRATOR_SKILL_NAME,
-            "skill_link": str(skill_link.absolute()),
-            "skill_target": str(skill_target.resolve(strict=False)),
+            "skills": [
+                {
+                    "name": name,
+                    "link": str(link.absolute()),
+                    "target": str(target.resolve(strict=False)),
+                }
+                for name, link, target in skill_records
+            ],
         },
     )
 
@@ -401,49 +460,106 @@ def _write_legacy_install_receipt(skill_link: Path, skill_target: Path) -> None:
     )
 
 
-def _read_install_receipt() -> tuple[Path, Path] | None:
+def _read_install_receipt_payload() -> dict[str, Any] | None:
     try:
         payload = json.loads(
             validate_private_file(_install_receipt_path()).read_text(encoding="utf-8")
         )
     except (OSError, RuntimeError, ValueError):
         return None
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema") != INSTALL_RECEIPT_SCHEMA
-        or payload.get("skill_name") != ORCHESTRATOR_SKILL_NAME
-    ):
+    return payload if isinstance(payload, dict) else None
+
+
+def _read_install_receipt_bytes() -> bytes | None:
+    try:
+        return validate_private_file(_install_receipt_path()).read_bytes()
+    except (OSError, RuntimeError, ValueError):
         return None
-    link = payload.get("skill_link")
-    target = payload.get("skill_target")
-    if not isinstance(link, str) or not isinstance(target, str):
+
+
+def _restore_install_receipt(previous_receipt: bytes | None) -> None:
+    if previous_receipt is None:
+        _install_receipt_path().unlink(missing_ok=True)
+        return
+    atomic_write(_install_receipt_path(), previous_receipt)
+
+
+def _receipt_record_is_valid(name: str, link: Path, target: Path) -> bool:
+    return (
+        name in ORCHESTRATOR_SKILL_NAMES
+        and link.is_absolute()
+        and target.is_absolute()
+        and target.resolve(strict=False) == _orchestrator_skill_target(name)
+        and link.name == name
+        and link.parent.name == "skills"
+    )
+
+
+def _receipt_skill_records() -> tuple[tuple[str, Path, Path], ...] | None:
+    payload = _read_install_receipt_payload()
+    if payload is None:
         return None
-    return Path(link), Path(target)
+    schema = payload.get("schema")
+    if schema == INSTALL_RECEIPT_SCHEMA:
+        raw_skills = payload.get("skills")
+        if (
+            not isinstance(raw_skills, list)
+            or len(raw_skills) != len(ORCHESTRATOR_SKILL_NAMES)
+        ):
+            return None
+        parsed: dict[str, tuple[Path, Path]] = {}
+        for raw_skill in raw_skills:
+            if not isinstance(raw_skill, dict):
+                return None
+            name = raw_skill.get("name")
+            link = raw_skill.get("link")
+            target = raw_skill.get("target")
+            if (
+                not isinstance(name, str)
+                or not isinstance(link, str)
+                or not isinstance(target, str)
+                or name in parsed
+            ):
+                return None
+            link_path = Path(link)
+            target_path = Path(target)
+            if not _receipt_record_is_valid(name, link_path, target_path):
+                return None
+            parsed[name] = (link_path, target_path)
+        if set(parsed) != set(ORCHESTRATOR_SKILL_NAMES):
+            return None
+        return tuple((name, *parsed[name]) for name in ORCHESTRATOR_SKILL_NAMES)
+    if schema == 2:
+        name = payload.get("skill_name")
+        link = payload.get("skill_link")
+        target = payload.get("skill_target")
+        if (
+            not isinstance(name, str)
+            or not isinstance(link, str)
+            or not isinstance(target, str)
+        ):
+            return None
+        link_path = Path(link)
+        target_path = Path(target)
+        if not _receipt_record_is_valid(name, link_path, target_path):
+            return None
+        return ((name, link_path, target_path),)
+    return None
+
+
+def _read_install_receipt() -> tuple[Path, Path] | None:
+    for name, link, target in _receipt_skill_records() or ():
+        if name == ORCHESTRATOR_SKILL_NAME:
+            return link, target
+    return None
 
 
 def _receipt_skill_paths() -> tuple[Path, Path] | None:
-    receipt = _read_install_receipt()
-    if receipt is None:
-        return None
-    link, target = receipt
-    if (
-        not link.is_absolute()
-        or not target.is_absolute()
-        or target.resolve(strict=False) != _orchestrator_skill_target()
-        or link.name != ORCHESTRATOR_SKILL_NAME
-        or link.parent.name != "skills"
-    ):
-        return None
-    return link, target
+    return _read_install_receipt()
 
 
 def _legacy_receipt_skill_paths() -> tuple[Path, Path] | None:
-    try:
-        payload = json.loads(
-            validate_private_file(_install_receipt_path()).read_text(encoding="utf-8")
-        )
-    except (OSError, RuntimeError, ValueError):
-        return None
+    payload = _read_install_receipt_payload()
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         return None
     link = payload.get("luna_skill_link")
@@ -466,54 +582,62 @@ def _legacy_receipt_skill_paths() -> tuple[Path, Path] | None:
     return link_path, target_path
 
 
-def _installed_orchestrator_skill_ready() -> tuple[bool, str]:
-    link = _codex_home() / "skills" / ORCHESTRATOR_SKILL_NAME
-    target = _orchestrator_skill_target()
+def _installed_orchestrator_skills_ready() -> tuple[bool, str]:
+    skills_directory = _codex_home() / "skills"
+    expected = tuple(
+        (
+            name,
+            skills_directory / name,
+            _orchestrator_skill_target(name),
+        )
+        for name in ORCHESTRATOR_SKILL_NAMES
+    )
     try:
-        receipt = _receipt_skill_paths()
-        if receipt != (link, target):
-            return False, str(link)
-        for directory in (link.parent.parent, link.parent):
+        if _receipt_skill_records() != expected:
+            return False, str(skills_directory)
+        for directory in (skills_directory.parent, skills_directory):
             info = directory.lstat()
             if (
                 not stat.S_ISDIR(info.st_mode)
                 or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) & 0o022
             ):
+                return False, str(skills_directory)
+        for name, link, target in expected:
+            if not _symlink_points_to(link, target):
                 return False, str(link)
-        if not _symlink_points_to(link, target):
-            return False, str(link)
-        source = _orchestrator_skill_source()
-        for relative in ORCHESTRATOR_SKILL_FILES:
-            installed = target / relative
-            info = installed.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077
-                or installed.read_bytes() != (source / relative).read_bytes()
-            ):
-                return False, str(link)
+            source = _orchestrator_skill_source(name)
+            for relative in ORCHESTRATOR_SKILL_FILES:
+                installed = target / relative
+                info = installed.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077
+                    or installed.read_bytes() != (source / relative).read_bytes()
+                ):
+                    return False, str(link)
     except (LifecycleError, OSError, RuntimeError, ValueError):
-        return False, str(link)
-    return True, str(link)
+        return False, str(skills_directory)
+    return True, str(skills_directory)
+
+
+def _installed_orchestrator_skill_ready() -> tuple[bool, str]:
+    return _installed_orchestrator_skills_ready()
 
 
 def uninstall() -> dict[str, Any]:
-    skill_link_removed = False
-    paths = _receipt_skill_paths()
-    if paths is not None:
-        skill_link, skill_target = paths
+    skill_links_removed: list[str] = []
+    for name, skill_link, skill_target in _receipt_skill_records() or ():
         if _symlink_points_to(skill_link, skill_target):
             skill_link.unlink()
-            skill_link_removed = True
-    else:
-        legacy = _legacy_receipt_skill_paths()
-        if legacy is not None:
-            skill_link, skill_target = legacy
-            if _symlink_points_to(skill_link, skill_target):
-                skill_link.unlink()
-                skill_link_removed = True
+            skill_links_removed.append(name)
+    legacy = _legacy_receipt_skill_paths()
+    if legacy is not None:
+        skill_link, skill_target = legacy
+        if _symlink_points_to(skill_link, skill_target):
+            skill_link.unlink()
+            skill_links_removed.append(LEGACY_LUNA_SKILL_NAME)
     removed: list[str] = []
     for path in (install_root(), runtime_root()):
         if not path.exists():
@@ -525,7 +649,8 @@ def uninstall() -> dict[str, Any]:
     return {
         "uninstalled": True,
         "removed": removed,
-        "skill_link_removed": skill_link_removed,
+        "skill_link_removed": bool(skill_links_removed),
+        "skill_links_removed": skill_links_removed,
         "accounts_preserved": True,
     }
 
@@ -543,7 +668,7 @@ def acceptance(provider: str) -> dict[str, Any]:
     elif provider == "kimi":
         required = {"real_codex", "codex_protocol", "wrapper", "openrouter"}
     elif provider == "claude":
-        required = {"real_codex", "codex_protocol", "wrapper", "claude_paths", "claude_worker"}
+        required = {"real_codex", "codex_protocol", "wrapper", "claude_route", "claude_worker"}
     else:
         raise LifecycleError(f"unknown provider: {provider}")
     checks = report["checks"]

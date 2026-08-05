@@ -110,14 +110,27 @@ def test_install_doctor_acceptance_and_uninstall_preserve_accounts(
     assert result.returncode == 0
     assert "codex-multiprovider" in result.stdout
     skill_link = Path(installed["orchestrator_skill_path"])
-    skill_target = install_root() / "skills" / "luna-orchestrator"
     assert skill_link == codex_home / "skills" / "luna-orchestrator"
-    assert skill_link.is_symlink()
-    assert os.readlink(skill_link) == str(skill_target.resolve())
-    for relative in macos.ORCHESTRATOR_SKILL_FILES:
-        assert (skill_target / relative).read_bytes() == (
-            ROOT / "skills" / "luna-orchestrator" / relative
-        ).read_bytes()
+    assert set(installed["orchestrator_skill_paths"]) == set(
+        macos.ORCHESTRATOR_SKILL_NAMES
+    )
+    for name in macos.ORCHESTRATOR_SKILL_NAMES:
+        skill_link = codex_home / "skills" / name
+        skill_target = install_root() / "skills" / name
+        assert Path(installed["orchestrator_skill_paths"][name]) == skill_link
+        assert skill_link.is_symlink()
+        assert os.readlink(skill_link) == str(skill_target.resolve())
+        for relative in macos.ORCHESTRATOR_SKILL_FILES:
+            assert (skill_target / relative).read_bytes() == (
+                ROOT / "skills" / name / relative
+            ).read_bytes()
+    receipt = json.loads(
+        (install_root() / "install-receipt.json").read_text(encoding="utf-8")
+    )
+    assert receipt["schema"] == macos.INSTALL_RECEIPT_SCHEMA
+    assert [skill["name"] for skill in receipt["skills"]] == list(
+        macos.ORCHESTRATOR_SKILL_NAMES
+    )
     assert stat.S_IMODE((install_root() / "install-receipt.json").stat().st_mode) == 0o600
     assert (install_root() / "openrouter-auth").is_file()
     assert (runtime_root() / "worker" / "claude_worker.mjs").is_file()
@@ -183,6 +196,7 @@ def test_install_replaces_the_owned_legacy_luna_worker_skill(
     new_link = Path(installed["orchestrator_skill_path"])
     assert new_link == skills / "luna-orchestrator"
     assert new_link.is_symlink()
+    assert (skills / "opus-orchestrator").is_symlink()
     assert not legacy_link.exists()
     assert not legacy_link.is_symlink()
     assert not legacy_target.exists()
@@ -190,6 +204,87 @@ def test_install_replaces_the_owned_legacy_luna_worker_skill(
         new_link,
         install_root() / "skills" / "luna-orchestrator",
     )
+
+
+def test_install_migrates_the_schema_two_luna_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    target = install_root() / "skills" / "luna-orchestrator"
+    target.mkdir(mode=0o700, parents=True)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o700, parents=True)
+    link = skills / "luna-orchestrator"
+    link.symlink_to(target.resolve(), target_is_directory=True)
+    macos.atomic_json(
+        install_root() / "install-receipt.json",
+        {
+            "schema": 2,
+            "skill_name": "luna-orchestrator",
+            "skill_link": str(link.absolute()),
+            "skill_target": str(target.resolve()),
+        },
+    )
+
+    installed = macos.install(install_node=False)
+
+    receipt = json.loads(
+        (install_root() / "install-receipt.json").read_text(encoding="utf-8")
+    )
+    assert receipt["schema"] == macos.INSTALL_RECEIPT_SCHEMA
+    assert set(skill["name"] for skill in receipt["skills"]) == set(
+        macos.ORCHESTRATOR_SKILL_NAMES
+    )
+    assert Path(installed["orchestrator_skill_paths"]["luna-orchestrator"]).is_symlink()
+    assert Path(installed["orchestrator_skill_paths"]["opus-orchestrator"]).is_symlink()
+
+
+def test_uninstall_reads_the_schema_two_luna_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    target = install_root() / "skills" / "luna-orchestrator"
+    target.mkdir(mode=0o700, parents=True)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o700, parents=True)
+    link = skills / "luna-orchestrator"
+    link.symlink_to(target.resolve(), target_is_directory=True)
+    macos.atomic_json(
+        install_root() / "install-receipt.json",
+        {
+            "schema": 2,
+            "skill_name": "luna-orchestrator",
+            "skill_link": str(link.absolute()),
+            "skill_target": str(target.resolve()),
+        },
+    )
+
+    removed = macos.uninstall()
+
+    assert removed["skill_link_removed"] is True
+    assert removed["skill_links_removed"] == ["luna-orchestrator"]
+    assert not link.is_symlink()
+
+
+def test_install_rolls_back_links_created_before_a_later_skill_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_install(tmp_path, monkeypatch)
+    original = Path.symlink_to
+
+    def fail_opus(link: Path, target: Path, *, target_is_directory: bool) -> None:
+        if link.name == "opus-orchestrator":
+            raise OSError("synthetic Opus link failure")
+        original(link, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", fail_opus)
+    with pytest.raises(OSError, match="synthetic Opus link failure"):
+        macos.install(install_node=False)
+
+    skills = Path(os.environ["CODEX_HOME"]) / "skills"
+    assert not (skills / "luna-orchestrator").is_symlink()
+    assert not (skills / "opus-orchestrator").is_symlink()
+    assert not (install_root() / "install-receipt.json").exists()
 
 
 def test_orchestrator_install_is_idempotent(
@@ -202,11 +297,12 @@ def test_orchestrator_install_is_idempotent(
 
     assert second["cli_path"] == first["cli_path"]
     assert second["orchestrator_skill_path"] == first["orchestrator_skill_path"]
-    skill_link = Path(second["orchestrator_skill_path"])
-    assert skill_link.is_symlink()
-    assert os.readlink(skill_link) == str(
-        (install_root() / "skills" / "luna-orchestrator").resolve()
-    )
+    for name in macos.ORCHESTRATOR_SKILL_NAMES:
+        skill_link = Path(second["orchestrator_skill_paths"][name])
+        assert skill_link.is_symlink()
+        assert os.readlink(skill_link) == str(
+            (install_root() / "skills" / name).resolve()
+        )
 
 
 def test_install_refuses_an_unattested_exact_skill_link(
@@ -305,6 +401,13 @@ def test_orchestrator_health_rejects_tampered_skill_until_reinstall(
             ROOT / "skills" / "luna-orchestrator" / relative
         ).read_bytes()
         assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    opus_target = install_root() / "skills" / "opus-orchestrator"
+    for relative in macos.ORCHESTRATOR_SKILL_FILES:
+        installed = opus_target / relative
+        assert installed.read_bytes() == (
+            ROOT / "skills" / "opus-orchestrator" / relative
+        ).read_bytes()
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o600
     assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is True
     assert macos.acceptance("openai")["passed"] is True
 
@@ -348,6 +451,9 @@ def test_uninstall_uses_receipt_after_codex_home_changes(
     _prepare_install(tmp_path, monkeypatch)
     installed = macos.install(install_node=False)
     original_link = Path(installed["orchestrator_skill_path"])
+    original_opus_link = Path(
+        installed["orchestrator_skill_paths"]["opus-orchestrator"]
+    )
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "different-codex-home"))
     assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is False
 
@@ -356,6 +462,8 @@ def test_uninstall_uses_receipt_after_codex_home_changes(
     assert removed["skill_link_removed"] is True
     assert not original_link.exists()
     assert not original_link.is_symlink()
+    assert not original_opus_link.exists()
+    assert not original_opus_link.is_symlink()
 
 
 def test_reinstall_moves_the_owned_skill_link_between_codex_homes(
@@ -364,17 +472,24 @@ def test_reinstall_moves_the_owned_skill_link_between_codex_homes(
     _, first_home = _prepare_install(tmp_path, monkeypatch)
     first = macos.install(install_node=False)
     first_link = Path(first["orchestrator_skill_path"])
+    first_opus_link = Path(first["orchestrator_skill_paths"]["opus-orchestrator"])
     second_home = tmp_path / "second-codex-home"
     monkeypatch.setenv("CODEX_HOME", str(second_home))
 
     second = macos.install(install_node=False)
     second_link = Path(second["orchestrator_skill_path"])
+    second_opus_link = Path(second["orchestrator_skill_paths"]["opus-orchestrator"])
 
     assert first_link == first_home / "skills" / "luna-orchestrator"
     assert not first_link.exists()
     assert not first_link.is_symlink()
+    assert first_opus_link == first_home / "skills" / "opus-orchestrator"
+    assert not first_opus_link.exists()
+    assert not first_opus_link.is_symlink()
     assert second_link == second_home / "skills" / "luna-orchestrator"
     assert second_link.is_symlink()
+    assert second_opus_link == second_home / "skills" / "opus-orchestrator"
+    assert second_opus_link.is_symlink()
     assert macos.doctor()["checks"]["orchestrator_skill"]["ok"] is True
     assert macos.uninstall()["skill_link_removed"] is True
     assert not second_link.is_symlink()
@@ -386,9 +501,11 @@ def test_failed_home_migration_preserves_the_previous_route_and_receipt(
     _prepare_install(tmp_path, monkeypatch)
     first = macos.install(install_node=False)
     first_link = Path(first["orchestrator_skill_path"])
+    first_opus_link = Path(first["orchestrator_skill_paths"]["opus-orchestrator"])
     target = (install_root() / "skills" / "luna-orchestrator").resolve()
     second_home = tmp_path / "second-codex-home"
     second_link = second_home / "skills" / "luna-orchestrator"
+    second_opus_link = second_home / "skills" / "opus-orchestrator"
     monkeypatch.setenv("CODEX_HOME", str(second_home))
     original = Path.symlink_to
 
@@ -401,7 +518,9 @@ def test_failed_home_migration_preserves_the_previous_route_and_receipt(
     monkeypatch.setattr(Path, "symlink_to", original)
 
     assert first_link.is_symlink()
+    assert first_opus_link.is_symlink()
     assert not second_link.is_symlink()
+    assert not second_opus_link.is_symlink()
     assert macos._receipt_skill_paths() == (first_link, target)
     assert macos.uninstall()["skill_link_removed"] is True
     assert not first_link.is_symlink()
@@ -461,11 +580,14 @@ def test_uninstall_preserves_a_replaced_skill_path(
     skill_link = Path(installed["orchestrator_skill_path"])
     skill_link.unlink()
     skill_link.write_text("user replacement", encoding="utf-8")
+    opus_link = Path(installed["orchestrator_skill_paths"]["opus-orchestrator"])
 
     removed = macos.uninstall()
 
-    assert removed["skill_link_removed"] is False
+    assert removed["skill_link_removed"] is True
+    assert removed["skill_links_removed"] == ["opus-orchestrator"]
     assert skill_link.read_text(encoding="utf-8") == "user replacement"
+    assert not opus_link.is_symlink()
 
 
 def test_kimi_acceptance_executes_but_never_returns_credential(

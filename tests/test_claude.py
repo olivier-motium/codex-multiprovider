@@ -16,6 +16,7 @@ from codex_multiprovider.providers.claude import (
     normalize_start,
 )
 from codex_multiprovider.providers.claude_policy import permission_contract
+from codex_multiprovider.providers.claude_route import ClaudeLaunch
 
 
 class Capture:
@@ -55,6 +56,42 @@ class FakeWorker:
         self.closed = True
 
 
+class FakeRoute:
+    def __init__(self, launcher: Path, config_dir: Path) -> None:
+        self.launcher = launcher
+        self.config_dir = config_dir
+        self.launches: list[tuple[str, str, int | None]] = []
+        self.outcomes: list[str] = []
+
+    def supports(self, model: str) -> bool:
+        return model == "claude-opus-5"
+
+    def launch(
+        self, *, thread_id: str, model: str, expected_route_epoch: int | None = None
+    ) -> ClaudeLaunch:
+        self.launches.append((thread_id, model, expected_route_epoch))
+        return ClaudeLaunch(
+            cli_path=str(self.launcher),
+            config_dir=str(self.config_dir),
+            environment={"AI_ACCOUNT_ROUTE_MODE": "managed"},
+            mode="managed",
+            profile="synthetic-profile",
+            account_ref="sha256:" + "a" * 64,
+            model=model,
+            route_epoch=expected_route_epoch or 7,
+        )
+
+    def promote(self, *, thread_id: str, launch: ClaudeLaunch) -> None:
+        self.outcomes.append("success")
+        return None
+
+    def record_outcome(self, launch: ClaudeLaunch, outcome: str) -> None:
+        self.outcomes.append(outcome)
+
+    def rebind_after_limit(self, **_values: Any) -> int:
+        return 8
+
+
 def _runtime(tmp_path: Path) -> tuple[ClaudeRuntime, Capture, Capture]:
     cli = tmp_path / "claude"
     cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -86,8 +123,70 @@ def test_binding_store_persists_only_routing_metadata(tmp_path: Path) -> None:
     persisted = store.path.read_text(encoding="utf-8")
     assert "prompt" not in persisted
     assert "completion" not in persisted
+    assert "profile" not in persisted
+    assert "account_ref" not in persisted
     with pytest.raises(ClaudeError, match="cannot change"):
         store.bind("thread-1", "claude-opus-5", str(cwd))
+
+
+def test_ai_accounts_route_owns_model_and_resumes_same_native_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    launcher = tmp_path / "ai-account-claude-route"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o700)
+    config_dir = tmp_path / "managed-claude"
+    config_dir.mkdir()
+    worker_script = tmp_path / "worker.mjs"
+    worker_script.write_text("", encoding="utf-8")
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    route = FakeRoute(launcher, config_dir)
+    runtime = ClaudeRuntime(
+        claude_cli=None,
+        claude_config_dir=None,
+        worker_script=worker_script,
+        parent=Capture(),  # type: ignore[arg-type]
+        core=Capture(),  # type: ignore[arg-type]
+        store=BindingStore(tmp_path / "runtime"),
+        route=route,  # type: ignore[arg-type]
+    )
+    runtime.store.bind("thread-1", "claude-opus-5", str(cwd))
+
+    for expected_session in ("session-1", "session-1"):
+        runtime.start_turn(
+            "start",
+            {
+                "threadId": "thread-1",
+                "input": [{"type": "text", "text": "synthetic"}],
+                "config": {"model_reasoning_effort": "max"},
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+            },
+        )
+        worker = FakeWorker.instances[-1]
+        assert worker.configuration["cliPath"] == str(launcher)
+        assert worker.configuration["claudeConfigDir"] == str(config_dir)
+        assert worker.configuration["launcherOwnsModel"] is True
+        assert worker.configuration["routeEnvironment"] == {
+            "AI_ACCOUNT_ROUTE_MODE": "managed"
+        }
+        worker.on_event(
+            {"type": "init", "model": "claude-opus-5", "sessionId": expected_session}
+        )
+        worker.on_event({"type": "result", "failed": False, "result": "done"})
+
+    assert route.launches == [
+        ("thread-1", "claude-opus-5", None),
+        ("thread-1", "claude-opus-5", 7),
+    ]
+    assert route.outcomes == ["success", "success"]
+    binding = runtime.store.get("thread-1")
+    assert binding is not None
+    assert binding.session_id == "session-1"
+    assert binding.route_epoch == 7
 
 
 def test_claude_start_normalization_is_provider_bound() -> None:

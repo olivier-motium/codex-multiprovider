@@ -4,6 +4,32 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 
 const MAX_TEXT = 128_000;
+const ROUTE_ENVIRONMENT = new Set([
+  "AI_ACCOUNT_ROUTE_MODE",
+  "AI_ACCOUNT_ROUTE_CONSUMER_ID",
+  "AI_ACCOUNT_ROUTE_SESSION_ID",
+  "AI_ACCOUNT_ROUTE_MODEL",
+  "AI_ACCOUNT_ROUTE_ID",
+  "AI_ACCOUNT_ROUTE_EPOCH",
+  "AI_ACCOUNT_ROUTE_PROFILE",
+  "AI_ACCOUNT_ROUTE_PACKAGE_SHA256",
+  "AI_ACCOUNT_ROUTE_ACCOUNT_REF",
+  "AI_ACCOUNT_ROUTE_CREDENTIAL_REF",
+  "AI_ACCOUNT_ROUTE_CLAUDE_EXECUTABLE",
+  "AI_ACCOUNT_ROUTE_CLAUDE_EXECUTABLE_SHA256",
+  "AI_ACCOUNT_ROUTE_CLAUDE_VERSION",
+]);
+const DISCOVERY_ROUTE_ENVIRONMENT = new Set([
+  "AI_ACCOUNT_ROUTE_MODE",
+  "AI_ACCOUNT_ROUTE_MODEL",
+  "AI_ACCOUNT_ROUTE_PROFILE",
+  "AI_ACCOUNT_ROUTE_PACKAGE_SHA256",
+  "AI_ACCOUNT_ROUTE_ACCOUNT_REF",
+  "AI_ACCOUNT_ROUTE_CREDENTIAL_REF",
+  "AI_ACCOUNT_ROUTE_CLAUDE_EXECUTABLE",
+  "AI_ACCOUNT_ROUTE_CLAUDE_EXECUTABLE_SHA256",
+  "AI_ACCOUNT_ROUTE_CLAUDE_VERSION",
+]);
 const decisions = new Map();
 let activeQuery = null;
 let configuration = null;
@@ -130,12 +156,18 @@ function project(message, state) {
     return;
   }
   if (message?.type === "assistant") {
+    if (typeof message.error === "string" && message.error) state.providerError = message.error;
     emit({
       type: "assistant",
       messageId: message.message?.id ?? message.uuid,
       blocks: compactBlocks(message.message?.content),
       error: message.error ?? null,
     });
+    return;
+  }
+  if (message?.type === "rate_limit_event") {
+    state.providerError = "rate_limit";
+    emit({ type: "provider_outcome", outcome: "rate_limit" });
     return;
   }
   if (message?.type === "user") {
@@ -150,6 +182,7 @@ function project(message, state) {
       failed: Boolean(message.is_error),
       stopReason: message.stop_reason ?? null,
       result: bounded(message.result ?? ""),
+      providerError: bounded(message.error ?? state.providerError ?? "", 4096),
     });
   }
 }
@@ -162,6 +195,29 @@ function isolatedEnvironment() {
   }
   environment.CLAUDE_CONFIG_DIR = configuration.claudeConfigDir;
   environment.CLAUDE_AGENT_SDK_CLIENT_APP = "codex-multiprovider/0.1";
+  const routeEnvironment = configuration.routeEnvironment ?? {};
+  if (typeof routeEnvironment !== "object" || Array.isArray(routeEnvironment)) {
+    throw new Error("invalid Claude route environment");
+  }
+  const routeEntries = Object.entries(routeEnvironment);
+  const expectedRouteEnvironment =
+    routeEnvironment.AI_ACCOUNT_ROUTE_MODE === "managed"
+      ? ROUTE_ENVIRONMENT
+      : routeEnvironment.AI_ACCOUNT_ROUTE_MODE === "discovery"
+        ? DISCOVERY_ROUTE_ENVIRONMENT
+        : new Set();
+  if (
+    routeEntries.length !== expectedRouteEnvironment.size ||
+    routeEntries.some(([name]) => !expectedRouteEnvironment.has(name))
+  ) {
+    throw new Error("invalid Claude route environment");
+  }
+  for (const [name, value] of routeEntries) {
+    if (!ROUTE_ENVIRONMENT.has(name) || typeof value !== "string" || !value) {
+      throw new Error("invalid Claude route environment");
+    }
+    environment[name] = value;
+  }
   return environment;
 }
 
@@ -192,7 +248,7 @@ async function run() {
     prompt: userPrompt(await promptBlocks(configuration.input)),
     options: {
       pathToClaudeCodeExecutable: executable,
-      model: configuration.model,
+      ...(configuration.launcherOwnsModel ? {} : { model: configuration.model }),
       effort: configuration.effort,
       cwd: configuration.cwd,
       tools: configuration.tools,
@@ -212,7 +268,7 @@ async function run() {
       stderr: (line) => emit({ type: "diagnostic", message: bounded(String(line), 4096) }),
     },
   });
-  const state = { sessionId: null, messageId: null };
+  const state = { sessionId: null, messageId: null, providerError: "" };
   for await (const message of activeQuery) project(message, state);
 }
 

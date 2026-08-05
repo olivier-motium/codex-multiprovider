@@ -2,6 +2,13 @@
 
 All notable changes are documented here. The project follows Semantic Versioning after its first public release.
 
+## 0.1.3 - 2026-08-05
+
+- Route every native Claude task through the exact-model AI Accounts launcher while preserving Codex task lifecycle, approvals, sandboxing, and same-session continuation.
+- Add visible Claude Opus 5 Max orchestration and install it alongside the Luna orchestrator with safe receipt migration.
+- Add DeepSeek V4 Flash through OpenRouter and repair hidden provider rows, restored task bindings, and large app-server frames.
+- Recheck a newly repaired exact-Codex receipt on model-list reads so the picker can recover without leaving provider rows hidden for the whole process lifetime.
+
 ## 0.1.2 - 2026-08-03
 
 - Resolve Luna availability exclusively through app-native visible task creation instead of the hidden subagent model list.
