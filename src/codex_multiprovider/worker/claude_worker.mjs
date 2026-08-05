@@ -157,12 +157,35 @@ function project(message, state) {
   }
   if (message?.type === "assistant") {
     if (typeof message.error === "string" && message.error) state.providerError = message.error;
+    const blocks = compactBlocks(message.message?.content);
+    const stopReason = message.message?.stop_reason ?? null;
     emit({
       type: "assistant",
       messageId: message.message?.id ?? message.uuid,
-      blocks: compactBlocks(message.message?.content),
+      blocks,
       error: message.error ?? null,
     });
+    // Some Claude Code builds persist and stream the final assistant message
+    // but keep the SDK stream open instead of emitting a trailing `result`.
+    // `end_turn` is the provider's semantic completion barrier, so project it
+    // once and close the query rather than leaving the native Codex turn live.
+    if (stopReason === "end_turn" && !state.resultEmitted) {
+      state.resultEmitted = true;
+      emit({
+        type: "result",
+        sessionId: state.sessionId,
+        failed: false,
+        stopReason,
+        result: bounded(
+          blocks
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join("\n"),
+        ),
+        providerError: bounded(state.providerError, 4096),
+      });
+      activeQuery?.close();
+    }
     return;
   }
   if (message?.type === "rate_limit_event") {
@@ -176,6 +199,8 @@ function project(message, state) {
     return;
   }
   if (message?.type === "result") {
+    if (state.resultEmitted) return;
+    state.resultEmitted = true;
     emit({
       type: "result",
       sessionId: message.session_id ?? state.sessionId,
@@ -268,7 +293,7 @@ async function run() {
       stderr: (line) => emit({ type: "diagnostic", message: bounded(String(line), 4096) }),
     },
   });
-  const state = { sessionId: null, messageId: null, providerError: "" };
+  const state = { sessionId: null, messageId: null, providerError: "", resultEmitted: false };
   for await (const message of activeQuery) project(message, state);
 }
 
