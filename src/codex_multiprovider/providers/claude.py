@@ -833,8 +833,10 @@ class ClaudeRuntime:
 
 
 def _effort(params: dict[str, Any]) -> str:
+    value = params.get("effort")
     config = params.get("config")
-    value = config.get("model_reasoning_effort") if isinstance(config, dict) else None
+    if value is None:
+        value = config.get("model_reasoning_effort") if isinstance(config, dict) else None
     if value is None:
         collaboration = params.get("collaborationMode")
         settings = collaboration.get("settings") if isinstance(collaboration, dict) else None

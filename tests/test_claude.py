@@ -161,7 +161,7 @@ def test_ai_accounts_route_owns_model_and_resumes_same_native_task(
             {
                 "threadId": "thread-1",
                 "input": [{"type": "text", "text": "synthetic"}],
-                "config": {"model_reasoning_effort": "max"},
+                "effort": "max",
                 "sandbox": "read-only",
                 "approvalPolicy": "never",
             },
@@ -214,7 +214,7 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
         {
             "threadId": "thread-1",
             "input": [{"type": "text", "text": "synthetic prompt"}],
-            "config": {"model_reasoning_effort": "max"},
+            "effort": "max",
             "sandbox": "workspace-write",
             "approvalPolicy": "on-request",
             "clientUserMessageId": "client-1",
