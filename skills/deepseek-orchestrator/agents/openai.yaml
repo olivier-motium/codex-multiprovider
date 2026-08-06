@@ -1,0 +1,11 @@
+interface:
+  display_name: "DeepSeek Orchestrator"
+  short_description: "Visible DeepSeek V4 Flash Max implementation tasks"
+  default_prompt: "Use $deepseek-orchestrator to coordinate these independent tracks as visible DeepSeek V4 Flash Max tasks under one Sol integrator."
+  triggers:
+    - "/deepseek-orchestrator"
+    - "$deepseek-orchestrator"
+    - "orchestrate with DeepSeek"
+    - "visible DeepSeek tasks"
+policy:
+  allow_implicit_invocation: false

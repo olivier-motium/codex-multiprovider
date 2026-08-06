@@ -1,6 +1,6 @@
 ---
 name: opus-orchestrator
-description: Use visible app-native Claude Opus 5 Max Codex tasks for two or more already-independent implementation tracks while one Sol task owns the outcome and integration. Use when the user explicitly asks for Opus orchestration or the requested outcome already contains concurrent non-overlapping tracks.
+description: Use visible app-native Claude Opus 5 XHigh Codex tasks for two or more already-independent implementation tracks while one Sol task owns the outcome and integration. Use when the user explicitly asks for Opus orchestration or the requested outcome already contains concurrent non-overlapping tracks.
 ---
 
 # Visible Claude Opus task orchestration
@@ -20,9 +20,8 @@ When orchestration applies and the active Codex surface can create visible
 tasks:
 
 1. Create one visible app-native task per independent, non-overlapping track
-   with the exact `claude-opus-5` model at `max` reasoning effort. `max` is the
-   SOTA setting for this route and is stronger than `xhigh`; never silently
-   downgrade the task to `xhigh` or another model.
+   with the exact `claude-opus-5` model at `xhigh` reasoning effort. Never
+   silently change the task to `max`, another effort, or another model.
 2. Give every task an exact workspace or worktree, owned files or subsystem,
    one direct check, and a stop line. Keep these as explicit prompt lines:
    `Ownership: <exact files or subsystem>`, `Check: <one direct command or
@@ -38,13 +37,13 @@ tasks:
    integration.
 5. Send a follow-up through the same task/thread (the app's
    `send_message_to_thread` surface) when more work is needed. Preserve its
-   existing `claude-opus-5` and `max` settings; do not create a replacement
+   existing `claude-opus-5` and `xhigh` settings; do not create a replacement
    task merely to continue the same track.
 
 Resolve availability only from the app-native visible task-creation surface and
 its destination-host model catalog/account route. The hidden subagent model
 list is not evidence that native Opus is unavailable. If the catalog exposes
-`claude-opus-5`, create the task with that exact model and `max` effort. Direct
+`claude-opus-5`, create the task with that exact model and `xhigh` effort. Direct
 Sol implementation is the only fallback, and is activated only when the
 app-native task-creation surface is unavailable or an actual visible task
 creation call fails. Do not substitute a hidden worker, Luna, Terra, or another

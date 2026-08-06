@@ -1,7 +1,7 @@
 interface:
   display_name: "Opus Orchestrator"
-  short_description: "Visible Claude Opus 5 Max implementation tasks"
-  default_prompt: "Use $opus-orchestrator to coordinate these existing independent tracks as visible app-native Claude Opus 5 Max tasks under one Sol integrator."
+  short_description: "Visible Claude Opus 5 XHigh implementation tasks"
+  default_prompt: "Use $opus-orchestrator to coordinate these existing independent tracks as visible app-native Claude Opus 5 XHigh tasks under one Sol integrator."
   triggers:
     - "/opus-orchestrator"
     - "$opus-orchestrator"

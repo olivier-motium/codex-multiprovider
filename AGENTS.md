@@ -6,6 +6,16 @@ request, load and follow the bundled `$outcome-driven-delivery` method at
 rules below add provider, security, and compatibility constraints only; they do
 not create extra milestones, reviews, test passes, packets, or pull requests.
 
+## First-time setup
+
+When the requested outcome is to install, configure, repair, or validate this
+tool for a new user, read and follow
+`skills/codex-multiprovider-onboard/SKILL.md`. Inspect before mutation, never
+place credentials in prompts, logs, Git, or shell history, and stop before any
+account, billing, repository, or other external mutation that the owner has not
+approved. Installation may write only the local paths named by that skill and
+must finish with its observable `doctor` and visible-task checks.
+
 ## Outcome first
 
 1. Pursue the requested observable outcome by the shortest reasonable path.
@@ -57,6 +67,22 @@ surface and the destination host's `create_thread` model catalog. The hidden
 `gpt-5.6-luna` is listed, create that visible task at `max` effort. Never
 substitute hidden Sol or Terra lanes for Luna; only an actual app-native absence
 or failed Luna creation call activates direct Sol implementation.
+
+## Visible DeepSeek orchestration
+
+When the user asks for DeepSeek orchestration, or independent implementation
+tracks are deliberately assigned to DeepSeek, use the installed
+`$deepseek-orchestrator` skill. Sol owns scope, approvals, integration, and the
+single delivery. Visible DeepSeek V4 Flash tasks own exact non-overlapping
+tracks and continue in the same task.
+
+Resolve availability only from the destination host's app-native task-creation
+catalog. Use the exact `deepseek/deepseek-v4-flash` model at `max` effort when
+the catalog exposes that combination. Never silently substitute another model,
+and never interpret orchestration controls as proof that DeepSeek's reasoning
+quality equals Opus. If the current app catalog is stale, complete install and
+restart recovery before judging availability; an actual visible task-creation
+failure activates direct Sol implementation.
 
 For ordinary development, run the smallest existing check that directly
 executes the changed behavior. The release workflow owns its declared build and

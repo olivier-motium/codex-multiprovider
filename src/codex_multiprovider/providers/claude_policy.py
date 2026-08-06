@@ -33,7 +33,8 @@ def permission_contract(params: dict[str, Any], cwd: str) -> dict[str, Any]:
     if type(network) is not bool:
         raise ClaudeError("Claude sandbox network access is invalid")
     writable = value.get("writableRoots", [])
-    runtime = params.get("runtimeWorkspaceRoots", [])
+    runtime_value = params.get("runtimeWorkspaceRoots")
+    runtime = [] if runtime_value is None else runtime_value
     if not isinstance(writable, list) or not isinstance(runtime, list):
         raise ClaudeError("Claude sandbox roots are invalid")
     if any(not isinstance(item, str) for item in [*writable, *runtime]):
