@@ -437,6 +437,32 @@ def test_permission_contract_fails_closed_and_disables_unsandboxed_commands(
         permission_contract({"approvalPolicy": "on-request"}, str(cwd))
 
 
+@pytest.mark.parametrize(
+    ("profile", "mode"),
+    (
+        (":danger-full-access", "dangerFullAccess"),
+        (":workspace", "workspaceWrite"),
+        (":read-only", "readOnly"),
+    ),
+)
+def test_permission_contract_translates_builtin_permission_profiles(
+    tmp_path: Path, profile: str, mode: str
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+
+    contract = permission_contract(
+        {"permissions": profile, "approvalPolicy": "on-request"}, str(cwd)
+    )
+
+    assert contract["mode"] == mode
+    with pytest.raises(ClaudeError, match="no translatable"):
+        permission_contract(
+            {"permissions": "custom-profile", "approvalPolicy": "on-request"},
+            str(cwd),
+        )
+
+
 def test_permission_contract_accepts_null_runtime_workspace_roots(
     tmp_path: Path,
 ) -> None:

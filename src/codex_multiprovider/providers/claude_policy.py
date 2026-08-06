@@ -9,8 +9,21 @@ class ClaudeError(RuntimeError):
     pass
 
 
+BUILTIN_PERMISSION_POLICIES: dict[str, dict[str, Any]] = {
+    ":danger-full-access": {"type": "dangerFullAccess"},
+    ":workspace": {
+        "type": "workspaceWrite",
+        "networkAccess": False,
+        "writableRoots": [],
+    },
+    ":read-only": {"type": "readOnly", "networkAccess": False},
+}
+
+
 def permission_contract(params: dict[str, Any], cwd: str) -> dict[str, Any]:
     value = params.get("sandboxPolicy")
+    if value is None and isinstance(params.get("permissions"), str):
+        value = BUILTIN_PERMISSION_POLICIES.get(params["permissions"])
     if value is None and isinstance(params.get("sandbox"), str):
         value = {
             "danger-full-access": {"type": "dangerFullAccess"},
