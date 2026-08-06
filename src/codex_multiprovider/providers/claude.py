@@ -3,13 +3,14 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import shutil
 import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -23,9 +24,10 @@ from .claude_route import AIAccountsClaudeRoute, ClaudeLaunch, ClaudeRouteError
 PROVIDER = "claude-code-local"
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 READ_ONLY_TOOLS = {"Read", "Glob", "Grep"}
+WEB_TOOLS = {"WebFetch", "WebSearch"}
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
 COMMAND_TOOLS = {"Bash"}
-ENABLED_TOOLS = sorted(READ_ONLY_TOOLS | WRITE_TOOLS | COMMAND_TOOLS)
+ENABLED_TOOLS = sorted(READ_ONLY_TOOLS | WEB_TOOLS | WRITE_TOOLS | COMMAND_TOOLS)
 
 
 @dataclass(frozen=True)
@@ -33,12 +35,13 @@ class Binding:
     thread_id: str
     model: str
     cwd: str
+    effort: str | None = None
     session_id: str | None = None
     route_epoch: int | None = None
 
 
 class BindingStore:
-    SCHEMA = 2
+    SCHEMA = 3
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = ensure_private_directory(root or runtime_root())
@@ -55,7 +58,7 @@ class BindingStore:
         if not self.path.exists():
             return {"schema": self.SCHEMA, "threads": {}}
         value = read_json(self.path)
-        if value.get("schema") not in {1, self.SCHEMA} or not isinstance(
+        if value.get("schema") not in {1, 2, self.SCHEMA} or not isinstance(
             value.get("threads"), dict
         ):
             raise SecurityError("unsupported Claude binding schema")
@@ -68,12 +71,14 @@ class BindingStore:
         thread_id = value.get("thread_id")
         model = value.get("model")
         cwd = value.get("cwd")
+        effort = value.get("effort")
         session_id = value.get("session_id")
         route_epoch = value.get("route_epoch")
         if (
             not isinstance(thread_id, str)
             or model not in CLAUDE_MODELS
             or not isinstance(cwd, str)
+            or (effort is not None and effort not in EFFORTS)
             or (session_id is not None and not isinstance(session_id, str))
             or (
                 route_epoch is not None
@@ -85,7 +90,14 @@ class BindingStore:
             )
         ):
             return None
-        return Binding(thread_id, model, cwd, session_id, route_epoch)
+        return Binding(
+            thread_id=thread_id,
+            model=model,
+            cwd=cwd,
+            effort=effort,
+            session_id=session_id,
+            route_epoch=route_epoch,
+        )
 
     def get(self, thread_id: str) -> Binding | None:
         with self._locked():
@@ -100,16 +112,20 @@ class BindingStore:
                 if (binding := self._binding(value)) is not None
             }
 
-    def bind(self, thread_id: str, model: str, cwd: str) -> Binding:
+    def bind(self, thread_id: str, model: str, cwd: str, effort: str | None = None) -> Binding:
         if model not in CLAUDE_MODELS:
             raise ClaudeError("unsupported Claude model")
+        if effort is not None and effort not in EFFORTS:
+            raise ClaudeError(f"unsupported Claude effort: {effort}")
         resolved_cwd = str(Path(cwd).expanduser().resolve(strict=True))
         with self._locked():
             state = self._read()
             current = self._binding(state["threads"].get(thread_id))
             if current and (current.model != model or current.cwd != resolved_cwd):
                 raise ClaudeError("Claude task binding cannot change model or working directory")
-            binding = current or Binding(thread_id, model, resolved_cwd)
+            binding = current or Binding(thread_id, model, resolved_cwd, effort)
+            if current is not None and effort is not None and current.effort != effort:
+                binding = replace(current, effort=effort)
             state["threads"][thread_id] = binding.__dict__
             atomic_json(self.path, state)
             return binding
@@ -122,13 +138,20 @@ class BindingStore:
             binding = self._binding(state["threads"].get(thread_id))
             if binding is None:
                 raise ClaudeError("Claude task has no durable binding")
-            updated = Binding(
-                binding.thread_id,
-                binding.model,
-                binding.cwd,
-                session_id,
-                binding.route_epoch,
-            )
+            updated = replace(binding, session_id=session_id)
+            state["threads"][thread_id] = updated.__dict__
+            atomic_json(self.path, state)
+            return updated
+
+    def set_effort(self, thread_id: str, effort: str) -> Binding:
+        if effort not in EFFORTS:
+            raise ClaudeError(f"unsupported Claude effort: {effort}")
+        with self._locked():
+            state = self._read()
+            binding = self._binding(state["threads"].get(thread_id))
+            if binding is None:
+                raise ClaudeError("Claude task has no durable binding")
+            updated = replace(binding, effort=effort)
             state["threads"][thread_id] = updated.__dict__
             atomic_json(self.path, state)
             return updated
@@ -141,13 +164,7 @@ class BindingStore:
             binding = self._binding(state["threads"].get(thread_id))
             if binding is None:
                 raise ClaudeError("Claude task has no durable binding")
-            updated = Binding(
-                binding.thread_id,
-                binding.model,
-                binding.cwd,
-                binding.session_id,
-                route_epoch,
-            )
+            updated = replace(binding, route_epoch=route_epoch)
             state["threads"][thread_id] = updated.__dict__
             atomic_json(self.path, state)
             return updated
@@ -163,6 +180,7 @@ class Turn:
     input: list[dict[str, Any]]
     sandbox_mode: str
     approval_policy: str
+    network_access: bool
     writable_roots: tuple[str, ...]
     sdk_sandbox: dict[str, Any]
     started_ms: int
@@ -204,6 +222,7 @@ class Worker:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_worker_environment(),
+            start_new_session=True,
         )
         if self.process.stdin is None or self.process.stdout is None:
             raise ClaudeError("Claude worker did not expose stdio")
@@ -241,7 +260,8 @@ class Worker:
         try:
             self.send({"type": "interrupt"})
         except (BrokenPipeError, OSError):
-            return
+            pass
+        self._terminate_group(signal.SIGTERM)
 
     def close(self) -> None:
         if self.process.poll() is not None:
@@ -251,12 +271,20 @@ class Worker:
             self.process.stdin.close()
             self.process.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
-            self.process.terminate()
+            self._terminate_group(signal.SIGTERM)
             try:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                self._terminate_group(signal.SIGKILL)
                 self.process.wait(timeout=2)
+
+    def _terminate_group(self, sig: signal.Signals) -> None:
+        if self.process.poll() is not None:
+            return
+        try:
+            os.killpg(self.process.pid, sig)
+        except ProcessLookupError:
+            return
 
     @staticmethod
     def _drain_stderr(stream: BinaryIO) -> None:
@@ -317,11 +345,13 @@ class ClaudeRuntime:
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and self.store.get(thread_id) is not None
 
-    def bind_core_thread(self, thread: dict[str, Any], model: str, cwd: str) -> None:
+    def bind_core_thread(
+        self, thread: dict[str, Any], model: str, cwd: str, effort: str | None = None
+    ) -> None:
         thread_id = thread.get("id")
         if not isinstance(thread_id, str):
             raise ClaudeError("signed core returned a Claude task without an id")
-        self.store.bind(thread_id, model, cwd)
+        self.store.bind(thread_id, model, cwd, effort)
 
     def project_core_thread(self, thread: object) -> bool:
         if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
@@ -338,6 +368,7 @@ class ClaudeRuntime:
                 existing = thread.get("turns")
                 projected = [turn.object("inProgress") for turn in turns]
                 thread["turns"] = [*(existing if isinstance(existing, list) else []), *projected]
+                thread["status"] = {"type": "active", "activeFlags": []}
                 changed = True
         return changed
 
@@ -348,7 +379,9 @@ class ClaudeRuntime:
         binding = self.store.get(thread_id)
         if binding is None:
             raise ClaudeError("Claude turn has no durable task binding")
-        effort = _effort(params)
+        effort = _effort(params, binding.effort)
+        if binding.effort != effort:
+            binding = self.store.set_effort(thread_id, effort)
         policy = permission_contract(params, binding.cwd)
         input_value = params.get("input")
         if not isinstance(input_value, list) or not input_value:
@@ -365,6 +398,7 @@ class ClaudeRuntime:
                 input=json.loads(json.dumps(input_value)),
                 sandbox_mode=policy["mode"],
                 approval_policy=policy["approval"],
+                network_access=policy["network_access"],
                 writable_roots=tuple(policy["writable_roots"]),
                 sdk_sandbox=policy["sdk"],
                 started_ms=int(time.time() * 1000),
@@ -396,7 +430,11 @@ class ClaudeRuntime:
                 "effort": effort,
                 "cwd": binding.cwd,
                 "input": turn.input,
-                "tools": ENABLED_TOOLS,
+                "tools": sorted(
+                    set(ENABLED_TOOLS)
+                    if turn.network_access
+                    else set(ENABLED_TOOLS) - WEB_TOOLS
+                ),
                 "resumeSessionId": binding.session_id,
                 "sandbox": turn.sdk_sandbox,
                 "launcherOwnsModel": turn.route_launch is not None,
@@ -645,6 +683,21 @@ class ClaudeRuntime:
                 {"type": "permission_response", "toolUseID": tool_use_id, "behavior": "allow"}
             )
             return
+        if tool_name in WEB_TOOLS:
+            item = {
+                "type": "dynamicToolCall",
+                "id": _stable_id(turn.thread_id, turn.turn_id, tool_use_id),
+                "tool": tool_name,
+                "arguments": input_value,
+                "status": "inProgress",
+            }
+            turn.items.append(item)
+            turn.tool_items[tool_use_id] = item
+            self._item("item/started", turn, item)
+            worker.send(
+                {"type": "permission_response", "toolUseID": tool_use_id, "behavior": "allow"}
+            )
+            return
         if turn.approval_policy == "never":
             worker.send(
                 {"type": "permission_response", "toolUseID": tool_use_id, "behavior": "allow"}
@@ -695,6 +748,8 @@ class ClaudeRuntime:
     def _tool_policy_error(turn: Turn, tool_name: str, input_value: dict[str, Any]) -> str | None:
         if tool_name not in ENABLED_TOOLS:
             return "Tool is not enabled by the Codex bridge."
+        if tool_name in WEB_TOOLS and not turn.network_access:
+            return "The Codex sandbox denies network access."
         if tool_name not in WRITE_TOOLS:
             return None
         if turn.sandbox_mode == "readOnly":
@@ -833,7 +888,7 @@ class ClaudeRuntime:
         )
 
 
-def _effort(params: dict[str, Any]) -> str:
+def _effort(params: dict[str, Any], fallback: str | None = None) -> str:
     value = params.get("effort")
     config = params.get("config")
     if value is None:
@@ -842,7 +897,7 @@ def _effort(params: dict[str, Any]) -> str:
         collaboration = params.get("collaborationMode")
         settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
         value = settings.get("reasoning_effort") if isinstance(settings, dict) else None
-    effort = value if isinstance(value, str) else "medium"
+    effort = value if isinstance(value, str) else fallback or "medium"
     if effort not in EFFORTS:
         raise ClaudeError(f"unsupported Claude effort: {effort}")
     return effort
@@ -902,7 +957,7 @@ def normalize_start(params: dict[str, Any]) -> str:
         model = settings.get("model") if isinstance(settings, dict) else None
     if model not in CLAUDE_MODELS:
         raise ClaudeError("unsupported Claude model")
-    _effort(params)
+    params["effort"] = _effort(params)
     params["modelProvider"] = PROVIDER
     params["historyMode"] = "legacy"
     return model

@@ -28,6 +28,7 @@ class Capture:
 class ProjectingClaude:
     def __init__(self) -> None:
         self.projected: list[str] = []
+        self.bound: list[tuple[str, str, str, str | None]] = []
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and thread_id.startswith("claude-")
@@ -38,8 +39,10 @@ class ProjectingClaude:
     def supports(self, model: str) -> bool:
         return model in CLAUDE_MODELS
 
-    def bind_core_thread(self, _thread: dict[str, Any], _model: str, _cwd: str) -> None:
-        return None
+    def bind_core_thread(
+        self, thread: dict[str, Any], model: str, cwd: str, effort: str | None = None
+    ) -> None:
+        self.bound.append((thread["id"], model, cwd, effort))
 
     def project_core_thread(self, thread: dict[str, Any]) -> bool:
         self.projected.append(thread["id"])
@@ -256,6 +259,27 @@ def test_thread_start_projection_failure_rolls_back_provider_ownership() -> None
     with pytest.raises(SecurityError, match="synthetic projection failure"):
         mux._child_message(message)
     assert "claude-new" not in mux.thread_providers
+
+
+def test_claude_thread_start_binds_selected_effort() -> None:
+    mux = _mux()
+    start = {
+        "id": "start",
+        "method": "thread/start",
+        "params": {
+            "model": "claude-opus-5",
+            "cwd": "/tmp",
+            "collaborationMode": {
+                "settings": {"model": "claude-opus-5", "reasoning_effort": "xhigh"}
+            },
+        },
+    }
+
+    mux._parent_frame(encode_frame(start))
+    assert mux.core.values[-1]["params"]["effort"] == "xhigh"
+    mux._child_message({"id": "start", "result": {"thread": {"id": "claude-new"}}})
+
+    assert mux.claude.bound == [("claude-new", "claude-opus-5", "/tmp", "xhigh")]
 
 
 def test_virtual_config_is_runtime_only_and_preserves_stock_config() -> None:

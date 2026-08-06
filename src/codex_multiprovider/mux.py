@@ -221,6 +221,7 @@ class Mux:
                     provider=CLAUDE_PROVIDER,
                     model=model,
                     cwd=params.get("cwd"),
+                    effort=params.get("effort"),
                 )
             else:
                 self.ledger.put(request_id, method, provider=OPENAI_PROVIDER, model=model)
@@ -320,7 +321,13 @@ class Mux:
                     cwd = pending.metadata.get("cwd")
                     if isinstance(cwd, str) and isinstance(model, str):
                         try:
-                            self.claude.bind_core_thread(thread, model, cwd)
+                            effort = pending.metadata.get("effort")
+                            self.claude.bind_core_thread(
+                                thread,
+                                model,
+                                cwd,
+                                effort if isinstance(effort, str) else None,
+                            )
                             return self.claude.project_core_thread(thread)
                         except (ClaudeError, SecurityError, OSError, ValueError):
                             self.thread_providers.pop(thread["id"], None)

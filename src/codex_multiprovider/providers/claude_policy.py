@@ -88,6 +88,7 @@ def permission_contract(params: dict[str, Any], cwd: str) -> dict[str, Any]:
     return {
         "mode": mode,
         "approval": approval,
+        "network_access": mode == "dangerFullAccess" or network,
         "writable_roots": [str(path) for path in roots] if mode == "workspaceWrite" else [],
         "sdk": sdk,
     }
