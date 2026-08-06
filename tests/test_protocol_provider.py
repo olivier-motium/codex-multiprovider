@@ -5,9 +5,14 @@ import json
 
 import pytest
 
-from codex_multiprovider.catalog import CLAUDE_MODELS, KIMI_MODEL, picker_model, project_catalog
+from codex_multiprovider.catalog import (
+    CLAUDE_MODELS,
+    DEEPSEEK_MODEL,
+    KIMI_MODEL,
+    picker_model,
+    project_catalog,
+)
 from codex_multiprovider.protocol import (
-    MAX_FRAME_BYTES,
     LockedWriter,
     ProtocolError,
     RequestLedger,
@@ -42,11 +47,9 @@ def test_protocol_rejects_non_object_frames(raw: bytes) -> None:
         decode_frame(raw)
 
 
-def test_protocol_rejects_oversize_frames() -> None:
-    with pytest.raises(ProtocolError, match="4 MiB"):
-        decode_frame(b"x" * (MAX_FRAME_BYTES + 1))
-    with pytest.raises(ProtocolError, match="4 MiB"):
-        encode_frame({"value": "x" * MAX_FRAME_BYTES})
+def test_protocol_preserves_large_native_frames() -> None:
+    value = {"value": "x" * (5 * 1024 * 1024)}
+    assert decode_frame(encode_frame(value)) == value
 
 
 def test_request_ledger_distinguishes_json_rpc_id_types() -> None:
@@ -60,13 +63,20 @@ def test_request_ledger_distinguishes_json_rpc_id_types() -> None:
 
 def test_catalog_adds_only_missing_virtual_models() -> None:
     result = {"data": [picker_model(KIMI_MODEL)]}
-    models_to_add = (KIMI_MODEL, *CLAUDE_MODELS)
+    models_to_add = (KIMI_MODEL, DEEPSEEK_MODEL, *CLAUDE_MODELS)
     assert project_catalog(result, models_to_add) is True
     models = [item["model"] for item in result["data"]]
     assert models.count(KIMI_MODEL) == 1
-    assert set(models) == {KIMI_MODEL, *CLAUDE_MODELS}
+    assert set(models) == {KIMI_MODEL, DEEPSEEK_MODEL, *CLAUDE_MODELS}
     assert project_catalog(result, models_to_add) is False
     assert picker_model(KIMI_MODEL)["contextWindow"] == CONTEXT_WINDOW
+    deepseek = picker_model(DEEPSEEK_MODEL)
+    assert deepseek["contextWindow"] == CONTEXT_WINDOW
+    assert [item["reasoningEffort"] for item in deepseek["supportedReasoningEfforts"]] == [
+        "high",
+        "max",
+    ]
+    assert deepseek["inputModalities"] == ["text"]
 
 
 def test_catalog_accepts_an_empty_ready_set() -> None:
@@ -91,6 +101,25 @@ def test_kimi_normalizes_start_and_bound_turn() -> None:
     normalize_bound_turn(bound)
     assert selected_model(bound) == KIMI_MODEL
     assert bound["collaborationMode"]["settings"]["model"] == KIMI_MODEL
+    assert bound["modelProvider"] == "openrouter"
+
+
+def test_deepseek_normalizes_start_and_bound_turn() -> None:
+    params = {"model": DEEPSEEK_MODEL, "config": {"model_reasoning_effort": "xhigh"}}
+    normalize_start(params, DEEPSEEK_MODEL)
+    assert params["modelProvider"] == "openrouter"
+    assert params["config"] == {
+        "model_context_window": CONTEXT_WINDOW,
+        "model_reasoning_effort": "max",
+    }
+    bound = {
+        "model": KIMI_MODEL,
+        "collaborationMode": {"settings": {"model": KIMI_MODEL}},
+        "config": {"model_reasoning_effort": "high"},
+    }
+    normalize_bound_turn(bound, DEEPSEEK_MODEL)
+    assert selected_model(bound) == DEEPSEEK_MODEL
+    assert bound["collaborationMode"]["settings"]["model"] == DEEPSEEK_MODEL
     assert bound["modelProvider"] == "openrouter"
 
 

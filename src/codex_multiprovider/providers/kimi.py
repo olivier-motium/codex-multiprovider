@@ -7,11 +7,20 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
-from ..catalog import KIMI_MODEL
+from ..catalog import DEEPSEEK_MODEL, KIMI_MODEL, OPENROUTER_MODELS
 
 PROVIDER = "openrouter"
 CONTEXT_WINDOW = 1_048_576
 EFFORTS = {"low", "high", "max"}
+MODEL_EFFORTS = {
+    KIMI_MODEL: EFFORTS,
+    # OpenRouter's xhigh is represented by the existing max effort value.
+    DEEPSEEK_MODEL: {"high", "max"},
+}
+MODEL_DEFAULT_EFFORT = {
+    KIMI_MODEL: "max",
+    DEEPSEEK_MODEL: "max",
+}
 
 
 class KimiConfigurationError(RuntimeError):
@@ -98,20 +107,36 @@ def selected_model(params: dict[str, Any]) -> str | None:
     return None
 
 
-def normalize_start(params: dict[str, Any]) -> None:
+def normalized_effort(model: str, effort: object) -> str:
+    if model not in OPENROUTER_MODELS:
+        raise KimiConfigurationError("unsupported OpenRouter model")
+    # DeepSeek's official xhigh level maps to Codex's existing max value.
+    if model == DEEPSEEK_MODEL and effort == "xhigh":
+        return "max"
+    if isinstance(effort, str) and effort in MODEL_EFFORTS[model]:
+        return effort
+    return MODEL_DEFAULT_EFFORT[model]
+
+
+def normalize_start(params: dict[str, Any], model: str | None = None) -> None:
+    model = model or selected_model(params)
+    if model not in OPENROUTER_MODELS:
+        raise KimiConfigurationError("unsupported OpenRouter model")
     params["modelProvider"] = PROVIDER
     config = params.setdefault("config", {})
     if not isinstance(config, dict):
-        raise KimiConfigurationError("Kimi request config is not an object")
+        raise KimiConfigurationError("OpenRouter request config is not an object")
     config["model_context_window"] = CONTEXT_WINDOW
-    effort = config.get("model_reasoning_effort")
-    if effort not in EFFORTS:
-        config["model_reasoning_effort"] = "max"
+    config["model_reasoning_effort"] = normalized_effort(
+        model, config.get("model_reasoning_effort")
+    )
 
 
-def normalize_bound_turn(params: dict[str, Any]) -> None:
-    params["model"] = KIMI_MODEL
+def normalize_bound_turn(params: dict[str, Any], model: str = KIMI_MODEL) -> None:
+    if model not in OPENROUTER_MODELS:
+        raise KimiConfigurationError("unsupported OpenRouter model")
+    params["model"] = model
     collaboration = params.get("collaborationMode")
     if isinstance(collaboration, dict) and isinstance(collaboration.get("settings"), dict):
-        collaboration["settings"]["model"] = KIMI_MODEL
-    normalize_start(params)
+        collaboration["settings"]["model"] = model
+    normalize_start(params, model)

@@ -18,6 +18,7 @@ from ..paths import runtime_root
 from ..protocol import LockedWriter, decode_frame
 from ..security import SecurityError, atomic_json, ensure_private_directory, read_json
 from .claude_policy import ClaudeError, path_within, permission_contract, policy_path
+from .claude_route import AIAccountsClaudeRoute, ClaudeLaunch, ClaudeRouteError
 
 PROVIDER = "claude-code-local"
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
@@ -33,10 +34,11 @@ class Binding:
     model: str
     cwd: str
     session_id: str | None = None
+    route_epoch: int | None = None
 
 
 class BindingStore:
-    SCHEMA = 1
+    SCHEMA = 2
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = ensure_private_directory(root or runtime_root())
@@ -53,9 +55,11 @@ class BindingStore:
         if not self.path.exists():
             return {"schema": self.SCHEMA, "threads": {}}
         value = read_json(self.path)
-        if value.get("schema") != self.SCHEMA or not isinstance(value.get("threads"), dict):
+        if value.get("schema") not in {1, self.SCHEMA} or not isinstance(
+            value.get("threads"), dict
+        ):
             raise SecurityError("unsupported Claude binding schema")
-        return value
+        return {"schema": self.SCHEMA, "threads": value["threads"]}
 
     @staticmethod
     def _binding(value: object) -> Binding | None:
@@ -65,14 +69,23 @@ class BindingStore:
         model = value.get("model")
         cwd = value.get("cwd")
         session_id = value.get("session_id")
+        route_epoch = value.get("route_epoch")
         if (
             not isinstance(thread_id, str)
             or model not in CLAUDE_MODELS
             or not isinstance(cwd, str)
             or (session_id is not None and not isinstance(session_id, str))
+            or (
+                route_epoch is not None
+                and (
+                    isinstance(route_epoch, bool)
+                    or not isinstance(route_epoch, int)
+                    or route_epoch < 1
+                )
+            )
         ):
             return None
-        return Binding(thread_id, model, cwd, session_id)
+        return Binding(thread_id, model, cwd, session_id, route_epoch)
 
     def get(self, thread_id: str) -> Binding | None:
         with self._locked():
@@ -109,7 +122,32 @@ class BindingStore:
             binding = self._binding(state["threads"].get(thread_id))
             if binding is None:
                 raise ClaudeError("Claude task has no durable binding")
-            updated = Binding(binding.thread_id, binding.model, binding.cwd, session_id)
+            updated = Binding(
+                binding.thread_id,
+                binding.model,
+                binding.cwd,
+                session_id,
+                binding.route_epoch,
+            )
+            state["threads"][thread_id] = updated.__dict__
+            atomic_json(self.path, state)
+            return updated
+
+    def set_route_epoch(self, thread_id: str, route_epoch: int) -> Binding:
+        if isinstance(route_epoch, bool) or not isinstance(route_epoch, int) or route_epoch < 1:
+            raise ClaudeError("AI Accounts returned an invalid route epoch")
+        with self._locked():
+            state = self._read()
+            binding = self._binding(state["threads"].get(thread_id))
+            if binding is None:
+                raise ClaudeError("Claude task has no durable binding")
+            updated = Binding(
+                binding.thread_id,
+                binding.model,
+                binding.cwd,
+                binding.session_id,
+                route_epoch,
+            )
             state["threads"][thread_id] = updated.__dict__
             atomic_json(self.path, state)
             return updated
@@ -129,10 +167,12 @@ class Turn:
     sdk_sandbox: dict[str, Any]
     started_ms: int
     session_id: str | None = None
+    route_launch: ClaudeLaunch | None = None
     items: list[dict[str, Any]] = field(default_factory=list)
     tool_items: dict[str, dict[str, Any]] = field(default_factory=dict)
     text_items: dict[str, dict[str, Any]] = field(default_factory=dict)
     final_text: str = ""
+    provider_outcome: str | None = None
     terminal: bool = False
     interrupted: bool = False
 
@@ -237,15 +277,25 @@ class ClaudeRuntime:
     def __init__(
         self,
         *,
-        claude_cli: str,
-        claude_config_dir: str,
+        claude_cli: str | None,
+        claude_config_dir: str | None,
         worker_script: Path,
         parent: LockedWriter,
         core: LockedWriter,
         store: BindingStore | None = None,
+        route: AIAccountsClaudeRoute | None = None,
     ) -> None:
-        self.claude_cli = str(Path(claude_cli).expanduser().resolve(strict=True))
-        self.claude_config_dir = str(Path(claude_config_dir).expanduser().resolve(strict=True))
+        if route is None and (claude_cli is None or claude_config_dir is None):
+            raise ClaudeError("Claude requires AI Accounts routing or a local profile")
+        self.claude_cli = (
+            str(Path(claude_cli).expanduser().resolve(strict=True)) if claude_cli else None
+        )
+        self.claude_config_dir = (
+            str(Path(claude_config_dir).expanduser().resolve(strict=True))
+            if claude_config_dir
+            else None
+        )
+        self.route = route
         self.node = shutil.which("node")
         if self.node is None:
             raise ClaudeError("Node.js is required for Claude models")
@@ -258,6 +308,11 @@ class ClaudeRuntime:
         self._active: dict[str, tuple[Turn, Worker]] = {}
         self._approvals: dict[str, PendingApproval] = {}
         self._core_counter = 0
+
+    def supports(self, model: str) -> bool:
+        return model in CLAUDE_MODELS and (
+            self.route is None or self.route.supports(model)
+        )
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and self.store.get(thread_id) is not None
@@ -315,10 +370,28 @@ class ClaudeRuntime:
                 started_ms=int(time.time() * 1000),
                 session_id=binding.session_id,
             )
+            if self.route is not None:
+                try:
+                    launch = self.route.launch(
+                        thread_id=thread_id,
+                        model=binding.model,
+                        expected_route_epoch=binding.route_epoch,
+                    )
+                except ClaudeRouteError as error:
+                    raise ClaudeError(str(error)) from error
+                turn.route_launch = launch
+                if launch.route_epoch is not None:
+                    binding = self.store.set_route_epoch(thread_id, launch.route_epoch)
             self._turns.setdefault(thread_id, []).append(turn)
             configuration = {
-                "cliPath": self.claude_cli,
-                "claudeConfigDir": self.claude_config_dir,
+                "cliPath": (
+                    turn.route_launch.cli_path if turn.route_launch else self.claude_cli
+                ),
+                "claudeConfigDir": (
+                    turn.route_launch.config_dir
+                    if turn.route_launch
+                    else self.claude_config_dir
+                ),
                 "model": binding.model,
                 "effort": effort,
                 "cwd": binding.cwd,
@@ -326,6 +399,10 @@ class ClaudeRuntime:
                 "tools": ENABLED_TOOLS,
                 "resumeSessionId": binding.session_id,
                 "sandbox": turn.sdk_sandbox,
+                "launcherOwnsModel": turn.route_launch is not None,
+                "routeEnvironment": (
+                    turn.route_launch.environment if turn.route_launch else {}
+                ),
             }
             event_gate = threading.Event()
 
@@ -394,6 +471,8 @@ class ClaudeRuntime:
         return True
 
     def _event(self, turn: Turn, event: dict[str, Any]) -> None:
+        if event.get("type") == "result":
+            self._route_result(turn, event)
         worker: Worker | None
         with self._lock:
             worker = self._locked_event(turn, event)
@@ -429,6 +508,9 @@ class ClaudeRuntime:
                     },
                 )
         elif kind == "assistant":
+            outcome = _provider_outcome(event.get("error"))
+            if outcome is not None:
+                turn.provider_outcome = outcome
             text = "\n".join(
                 block.get("text", "")
                 for block in event.get("blocks", [])
@@ -455,6 +537,10 @@ class ClaudeRuntime:
                 turn.final_text = text
         elif kind == "permission_request":
             self._permission(turn, event)
+        elif kind == "provider_outcome":
+            outcome = event.get("outcome")
+            if outcome in {"credits", "rate_limit", "unentitled"}:
+                turn.provider_outcome = outcome
         elif kind == "tool_result":
             self._tool_result(turn, event)
         elif kind == "result":
@@ -475,6 +561,47 @@ class ClaudeRuntime:
             else:
                 return self._fail(turn, str(event.get("message") or "Claude worker failed"))
         return None
+
+    def _route_result(self, turn: Turn, event: dict[str, Any]) -> None:
+        if self.route is None or turn.route_launch is None or turn.interrupted:
+            return
+        failed = event.get("failed") is True
+        outcome = (
+            turn.provider_outcome
+            or _provider_outcome(event.get("providerError"))
+            or _provider_outcome(event.get("stopReason"))
+            or _provider_outcome(event.get("result"))
+        )
+        if not failed:
+            outcome = "success"
+        if outcome is None:
+            return
+        try:
+            if outcome == "success":
+                managed = self.route.promote(
+                    thread_id=turn.thread_id,
+                    launch=turn.route_launch,
+                )
+                if managed is not None and managed.route_epoch is not None:
+                    self.store.set_route_epoch(turn.thread_id, managed.route_epoch)
+                return
+            self.route.record_outcome(turn.route_launch, outcome)
+            if (
+                outcome in {"credits", "rate_limit"}
+                and turn.session_id
+                and turn.route_launch.mode == "managed"
+            ):
+                epoch = self.route.rebind_after_limit(
+                    thread_id=turn.thread_id,
+                    launch=turn.route_launch,
+                    claude_session_id=turn.session_id,
+                )
+                if epoch is not None:
+                    self.store.set_route_epoch(turn.thread_id, epoch)
+        except (ClaudeRouteError, ClaudeError, OSError):
+            # Never replay a provider turn merely because route bookkeeping
+            # failed. The next turn revalidates the route and fails closed.
+            return
 
     def _text_item(self, turn: Turn, source_id: str) -> dict[str, Any]:
         if source_id not in turn.text_items:
@@ -706,8 +833,10 @@ class ClaudeRuntime:
 
 
 def _effort(params: dict[str, Any]) -> str:
+    value = params.get("effort")
     config = params.get("config")
-    value = config.get("model_reasoning_effort") if isinstance(config, dict) else None
+    if value is None:
+        value = config.get("model_reasoning_effort") if isinstance(config, dict) else None
     if value is None:
         collaboration = params.get("collaborationMode")
         settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
@@ -725,6 +854,43 @@ def _stable_id(*values: str) -> str:
 def _worker_environment() -> dict[str, str]:
     allowed = {"HOME", "PATH", "SHELL", "TMPDIR", "USER", "LOGNAME", "LANG"}
     return {name: value for name, value in os.environ.items() if name in allowed}
+
+
+def _provider_outcome(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.casefold()
+    if "out of usage credits" in normalized or "usage credits" in normalized:
+        return "credits"
+    if any(
+        marker in normalized
+        for marker in (
+            "rate limit",
+            "rate_limit",
+            "capacity limit",
+            "usage limit",
+            "limit reached",
+            "too many requests",
+            "subscription capacity",
+            "account capacity",
+            "http 429",
+            "status 429",
+        )
+    ):
+        return "rate_limit"
+    if any(
+        marker in normalized
+        for marker in (
+            "not entitled",
+            "model unavailable",
+            "model is unavailable",
+            "not available for your account",
+            "does not have access",
+            "not enabled for your account",
+        )
+    ):
+        return "unentitled"
+    return None
 
 
 def normalize_start(params: dict[str, Any]) -> str:

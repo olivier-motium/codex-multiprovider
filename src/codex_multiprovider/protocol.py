@@ -5,16 +5,12 @@ import threading
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
-MAX_FRAME_BYTES = 4 * 1024 * 1024
-
 
 class ProtocolError(RuntimeError):
     pass
 
 
 def decode_frame(raw: bytes) -> dict[str, Any]:
-    if len(raw) > MAX_FRAME_BYTES:
-        raise ProtocolError("JSON-RPC frame exceeds 4 MiB")
     try:
         value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -26,8 +22,6 @@ def decode_frame(raw: bytes) -> dict[str, Any]:
 
 def encode_frame(value: dict[str, Any]) -> bytes:
     raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(raw) > MAX_FRAME_BYTES:
-        raise ProtocolError("JSON-RPC frame exceeds 4 MiB")
     return raw + b"\n"
 
 
@@ -43,8 +37,6 @@ class LockedWriter:
             self._stream.flush()
 
     def raw(self, value: bytes) -> None:
-        if len(value) > MAX_FRAME_BYTES + 1:
-            raise ProtocolError("raw JSON-RPC frame exceeds 4 MiB")
         with self._lock:
             self._stream.write(value if value.endswith(b"\n") else value + b"\n")
             self._stream.flush()

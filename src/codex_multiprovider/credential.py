@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import sys
 
-from .config import Config
-from .providers.kimi import KimiConfigurationError, OpenRouterRuntime
+from .config import Config, valid_openrouter_api_key
+from .providers.kimi import KimiConfigurationError
 from .security import SecurityError
 
 
@@ -14,12 +14,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         config = Config.load()
-        if not config.openrouter_credential_command:
-            raise KimiConfigurationError("OpenRouter credential command is not configured")
-        credential = OpenRouterRuntime(
-            config.openrouter_base_url,
-            config.openrouter_credential_command,
-        ).credential()
+        credential = config.openrouter_api_key
+        if not valid_openrouter_api_key(credential):
+            raise KimiConfigurationError("OpenRouter API key is not configured")
     except (KimiConfigurationError, OSError, SecurityError) as error:
         print(f"credential helper failed: {error}", file=sys.stderr)
         return 2

@@ -17,6 +17,7 @@ SCHEMA = 1
 class Config:
     real_codex: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_api_key: str | None = None
     openrouter_credential_command: str | None = None
     claude_cli: str | None = None
     claude_config_dir: str | None = None
@@ -35,6 +36,9 @@ class Config:
         allowed = {field.name for field in dataclasses.fields(cls)}
         if set(values) - allowed:
             raise SecurityError("configuration has unknown keys")
+        api_key = values.get("openrouter_api_key")
+        if api_key is not None and not valid_openrouter_api_key(api_key):
+            raise SecurityError("OpenRouter API key has an invalid shape")
         return cls(**values)
 
     @classmethod
@@ -60,6 +64,9 @@ class Config:
             if not directory.is_dir():
                 raise ValueError("Claude config path is not a directory")
             value = str(directory)
+        elif normalized == "openrouter_api_key":
+            if not valid_openrouter_api_key(value):
+                raise ValueError("OpenRouter API key has an invalid shape")
         elif normalized == "openrouter_credential_command":
             if not shlex.split(value):
                 raise ValueError("credential command is empty")
@@ -73,10 +80,21 @@ class Config:
         return {
             "real_codex": self.real_codex,
             "openrouter_base_url": self.openrouter_base_url,
+            "openrouter_api_key_configured": bool(self.openrouter_api_key),
             "openrouter_credential_command_configured": bool(self.openrouter_credential_command),
             "claude_cli": self.claude_cli,
             "claude_config_dir": self.claude_config_dir,
         }
+
+
+def valid_openrouter_api_key(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and "\n" not in value
+        and "\r" not in value
+        and len(value) <= 4096
+    )
 
 
 def _discover_real_codex() -> str | None:
