@@ -315,6 +315,9 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     assert core.values[-1]["method"] == "thread/inject_items"
     injected = core.values[-1]["params"]["items"]
     assert injected[0]["role"] == "user"
+    assert injected[0]["content"] == [{"type": "input_text", "text": "synthetic prompt"}]
+    assert "id" not in injected[0]
+    assert "phase" not in injected[1]
     assert injected[1]["content"][0]["text"] == "done"
     completed = [value for value in parent.values if value.get("method") == "turn/completed"]
     assert completed[-1]["params"]["turn"]["status"] == "completed"
@@ -432,3 +435,51 @@ def test_permission_contract_fails_closed_and_disables_unsandboxed_commands(
     assert read_only["sdk"]["filesystem"]["allowWrite"] == []
     with pytest.raises(ClaudeError, match="no translatable"):
         permission_contract({"approvalPolicy": "on-request"}, str(cwd))
+
+
+@pytest.mark.parametrize(
+    ("profile", "mode"),
+    (
+        (":danger-full-access", "dangerFullAccess"),
+        (":workspace", "workspaceWrite"),
+        (":read-only", "readOnly"),
+    ),
+)
+def test_permission_contract_translates_builtin_permission_profiles(
+    tmp_path: Path, profile: str, mode: str
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+
+    contract = permission_contract(
+        {"permissions": profile, "approvalPolicy": "on-request"}, str(cwd)
+    )
+
+    assert contract["mode"] == mode
+    with pytest.raises(ClaudeError, match="no translatable"):
+        permission_contract(
+            {"permissions": "custom-profile", "approvalPolicy": "on-request"},
+            str(cwd),
+        )
+
+
+def test_permission_contract_accepts_null_runtime_workspace_roots(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+
+    contract = permission_contract(
+        {
+            "sandboxPolicy": {
+                "type": "workspaceWrite",
+                "networkAccess": False,
+                "writableRoots": [],
+            },
+            "runtimeWorkspaceRoots": None,
+            "approvalPolicy": "on-request",
+        },
+        str(cwd),
+    )
+
+    assert contract["writable_roots"] == [str(cwd)]

@@ -26,9 +26,13 @@ from ..security import (
 )
 
 CLAUDE_SDK_VERSION = "0.3.220"
-INSTALL_RECEIPT_SCHEMA = 3
-ORCHESTRATOR_SKILL_NAMES = ("luna-orchestrator", "opus-orchestrator")
-# Retain the singular name for callers of the pre-schema-3 private helpers.
+INSTALL_RECEIPT_SCHEMA = 4
+ORCHESTRATOR_SKILL_NAMES = (
+    "luna-orchestrator",
+    "opus-orchestrator",
+    "deepseek-orchestrator",
+)
+SCHEMA_THREE_SKILL_NAMES = ("luna-orchestrator", "opus-orchestrator")
 ORCHESTRATOR_SKILL_NAME = ORCHESTRATOR_SKILL_NAMES[0]
 LEGACY_LUNA_SKILL_NAME = "luna-worker"
 ORCHESTRATOR_SKILL_FILES = ("SKILL.md", "agents/openai.yaml")
@@ -238,7 +242,7 @@ def doctor() -> dict[str, Any]:
         _launcher_ready(cli_path, "codex_multiprovider.cli"),
         str(cli_path),
     )
-    skill_ok, skill_detail = _installed_orchestrator_skill_ready()
+    skill_ok, skill_detail = _installed_orchestrator_skills_ready()
     check("orchestrator_skill", skill_ok, skill_detail)
     return {
         "ok": all(value["ok"] for value in checks.values()),
@@ -386,7 +390,7 @@ def _ensure_owned_directory(path: Path) -> Path:
     return path
 
 
-def _orchestrator_skill_source(skill_name: str = ORCHESTRATOR_SKILL_NAME) -> Path:
+def _orchestrator_skill_source(skill_name: str) -> Path:
     if skill_name not in ORCHESTRATOR_SKILL_NAMES:
         raise LifecycleError(f"unknown orchestrator skill: {skill_name}")
     candidates = (
@@ -403,7 +407,7 @@ def _orchestrator_skill_source(skill_name: str = ORCHESTRATOR_SKILL_NAME) -> Pat
     raise LifecycleError(f"bundled {skill_name} skill files are unavailable")
 
 
-def _orchestrator_skill_target(skill_name: str = ORCHESTRATOR_SKILL_NAME) -> Path:
+def _orchestrator_skill_target(skill_name: str) -> Path:
     if skill_name not in ORCHESTRATOR_SKILL_NAMES:
         raise LifecycleError(f"unknown orchestrator skill: {skill_name}")
     return (install_root() / "skills" / skill_name).expanduser().resolve(strict=False)
@@ -426,13 +430,8 @@ def _install_receipt_path() -> Path:
 
 
 def _write_install_receipt(
-    skill_records: tuple[tuple[str, Path, Path], ...] | Path,
-    skill_target: Path | None = None,
+    skill_records: tuple[tuple[str, Path, Path], ...],
 ) -> None:
-    if isinstance(skill_records, Path):
-        if skill_target is None:
-            raise TypeError("skill_target is required for a singular skill receipt")
-        skill_records = ((ORCHESTRATOR_SKILL_NAME, skill_records, skill_target),)
     atomic_json(
         _install_receipt_path(),
         {
@@ -500,11 +499,16 @@ def _receipt_skill_records() -> tuple[tuple[str, Path, Path], ...] | None:
     if payload is None:
         return None
     schema = payload.get("schema")
-    if schema == INSTALL_RECEIPT_SCHEMA:
+    if schema in {3, INSTALL_RECEIPT_SCHEMA}:
+        expected_names = (
+            ORCHESTRATOR_SKILL_NAMES
+            if schema == INSTALL_RECEIPT_SCHEMA
+            else SCHEMA_THREE_SKILL_NAMES
+        )
         raw_skills = payload.get("skills")
         if (
             not isinstance(raw_skills, list)
-            or len(raw_skills) != len(ORCHESTRATOR_SKILL_NAMES)
+            or len(raw_skills) != len(expected_names)
         ):
             return None
         parsed: dict[str, tuple[Path, Path]] = {}
@@ -526,9 +530,9 @@ def _receipt_skill_records() -> tuple[tuple[str, Path, Path], ...] | None:
             if not _receipt_record_is_valid(name, link_path, target_path):
                 return None
             parsed[name] = (link_path, target_path)
-        if set(parsed) != set(ORCHESTRATOR_SKILL_NAMES):
+        if set(parsed) != set(expected_names):
             return None
-        return tuple((name, *parsed[name]) for name in ORCHESTRATOR_SKILL_NAMES)
+        return tuple((name, *parsed[name]) for name in expected_names)
     if schema == 2:
         name = payload.get("skill_name")
         link = payload.get("skill_link")
@@ -547,15 +551,11 @@ def _receipt_skill_records() -> tuple[tuple[str, Path, Path], ...] | None:
     return None
 
 
-def _read_install_receipt() -> tuple[Path, Path] | None:
+def _receipt_skill_paths() -> tuple[Path, Path] | None:
     for name, link, target in _receipt_skill_records() or ():
         if name == ORCHESTRATOR_SKILL_NAME:
             return link, target
     return None
-
-
-def _receipt_skill_paths() -> tuple[Path, Path] | None:
-    return _read_install_receipt()
 
 
 def _legacy_receipt_skill_paths() -> tuple[Path, Path] | None:
@@ -620,10 +620,6 @@ def _installed_orchestrator_skills_ready() -> tuple[bool, str]:
     except (LifecycleError, OSError, RuntimeError, ValueError):
         return False, str(skills_directory)
     return True, str(skills_directory)
-
-
-def _installed_orchestrator_skill_ready() -> tuple[bool, str]:
-    return _installed_orchestrator_skills_ready()
 
 
 def uninstall() -> dict[str, Any]:

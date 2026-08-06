@@ -239,6 +239,43 @@ def test_install_migrates_the_schema_two_luna_receipt(
     assert Path(installed["orchestrator_skill_paths"]["opus-orchestrator"]).is_symlink()
 
 
+def test_install_migrates_the_schema_three_two_skill_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, codex_home = _prepare_install(tmp_path, monkeypatch)
+    skills = codex_home / "skills"
+    skills.mkdir(mode=0o700, parents=True)
+    records = []
+    for name in macos.SCHEMA_THREE_SKILL_NAMES:
+        target = install_root() / "skills" / name
+        target.mkdir(mode=0o700, parents=True)
+        link = skills / name
+        link.symlink_to(target.resolve(), target_is_directory=True)
+        records.append(
+            {
+                "name": name,
+                "link": str(link.absolute()),
+                "target": str(target.resolve()),
+            }
+        )
+    macos.atomic_json(
+        install_root() / "install-receipt.json",
+        {"schema": 3, "skills": records},
+    )
+
+    installed = macos.install(install_node=False)
+
+    receipt = json.loads(
+        (install_root() / "install-receipt.json").read_text(encoding="utf-8")
+    )
+    assert receipt["schema"] == macos.INSTALL_RECEIPT_SCHEMA
+    assert [skill["name"] for skill in receipt["skills"]] == list(
+        macos.ORCHESTRATOR_SKILL_NAMES
+    )
+    for name in macos.ORCHESTRATOR_SKILL_NAMES:
+        assert Path(installed["orchestrator_skill_paths"][name]).is_symlink()
+
+
 def test_uninstall_reads_the_schema_two_luna_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -585,7 +622,10 @@ def test_uninstall_preserves_a_replaced_skill_path(
     removed = macos.uninstall()
 
     assert removed["skill_link_removed"] is True
-    assert removed["skill_links_removed"] == ["opus-orchestrator"]
+    assert removed["skill_links_removed"] == [
+        "opus-orchestrator",
+        "deepseek-orchestrator",
+    ]
     assert skill_link.read_text(encoding="utf-8") == "user replacement"
     assert not opus_link.is_symlink()
 

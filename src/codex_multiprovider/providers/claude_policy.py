@@ -9,8 +9,21 @@ class ClaudeError(RuntimeError):
     pass
 
 
+BUILTIN_PERMISSION_POLICIES: dict[str, dict[str, Any]] = {
+    ":danger-full-access": {"type": "dangerFullAccess"},
+    ":workspace": {
+        "type": "workspaceWrite",
+        "networkAccess": False,
+        "writableRoots": [],
+    },
+    ":read-only": {"type": "readOnly", "networkAccess": False},
+}
+
+
 def permission_contract(params: dict[str, Any], cwd: str) -> dict[str, Any]:
     value = params.get("sandboxPolicy")
+    if value is None and isinstance(params.get("permissions"), str):
+        value = BUILTIN_PERMISSION_POLICIES.get(params["permissions"])
     if value is None and isinstance(params.get("sandbox"), str):
         value = {
             "danger-full-access": {"type": "dangerFullAccess"},
@@ -33,7 +46,8 @@ def permission_contract(params: dict[str, Any], cwd: str) -> dict[str, Any]:
     if type(network) is not bool:
         raise ClaudeError("Claude sandbox network access is invalid")
     writable = value.get("writableRoots", [])
-    runtime = params.get("runtimeWorkspaceRoots", [])
+    runtime_value = params.get("runtimeWorkspaceRoots")
+    runtime = [] if runtime_value is None else runtime_value
     if not isinstance(writable, list) or not isinstance(runtime, list):
         raise ClaudeError("Claude sandbox roots are invalid")
     if any(not isinstance(item, str) for item in [*writable, *runtime]):

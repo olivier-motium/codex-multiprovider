@@ -1,0 +1,11 @@
+interface:
+  display_name: "Codex Multiprovider Onboarding"
+  short_description: "Safely install and validate every requested route"
+  default_prompt: "Use $codex-multiprovider-onboard to install and validate this toolkit for me without exposing credentials or changing external accounts."
+  triggers:
+    - "/codex-multiprovider-onboard"
+    - "$codex-multiprovider-onboard"
+    - "install codex-multiprovider"
+    - "onboard codex-multiprovider"
+policy:
+  allow_implicit_invocation: true

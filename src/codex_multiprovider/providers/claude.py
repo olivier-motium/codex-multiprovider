@@ -792,19 +792,20 @@ class ClaudeRuntime:
 
     def _inject(self, turn: Turn) -> None:
         self._core_counter += 1
-        marker = f"cmp:{turn.turn_id}"
+        user_content = [
+            {"type": "input_text", "text": item["text"]}
+            for item in turn.input
+            if item.get("type") == "text" and isinstance(item.get("text"), str)
+        ]
         items = [
             {
-                "id": _stable_id(marker, "user"),
                 "type": "message",
                 "role": "user",
-                "content": turn.input,
+                "content": user_content,
             },
             {
-                "id": _stable_id(marker, "assistant"),
                 "type": "message",
                 "role": "assistant",
-                "phase": "final_answer",
                 "content": [{"type": "output_text", "text": turn.final_text}],
             },
         ]
