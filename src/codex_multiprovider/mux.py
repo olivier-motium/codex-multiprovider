@@ -344,18 +344,23 @@ class Mux:
         else:
             if not self._stopping and self._shutdown_reason == "parent-eof":
                 self._shutdown_reason = "core-eof"
+                self._exit_after_core_eof()
+            else:
+                self._persist_transport_trace()
+
+    def _exit_after_core_eof(self) -> None:
+        """Never leave a wrapper alive after its signed core disappears."""
+        try:
+            if self.claude is not None:
+                self.claude.abort()
+        finally:
             self._persist_transport_trace()
+            returncode = self.child.poll()
+            os._exit(returncode if isinstance(returncode, int) and returncode != 0 else 2)
 
     def _child_frame(self, raw: bytes) -> None:
         message = decode_frame(raw)
         request_id = message.get("id")
-        if isinstance(request_id, str) and request_id.startswith("cmp-core:"):
-            if "error" in message:
-                print(
-                    "codex-multiprovider: signed-core history injection failed",
-                    file=sys.stderr,
-                )
-            return
         try:
             changed = self._child_message(message)
         except (ClaudeError, SecurityError, OSError, ValueError):

@@ -570,3 +570,89 @@ def test_permission_contract_accepts_null_runtime_workspace_roots(
     )
 
     assert contract["writable_roots"] == [str(cwd)]
+
+
+def test_permission_contract_translates_canonical_permission_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmpdir))
+    managed = {
+        "type": "managed",
+        "file_system": {
+            "type": "restricted",
+            "entries": [
+                {
+                    "path": {"type": "special", "value": {"kind": "root"}},
+                    "access": "read",
+                },
+                {
+                    "path": {
+                        "type": "special",
+                        "value": {"kind": "project_roots", "subpath": None},
+                    },
+                    "access": "write",
+                },
+                {
+                    "path": {
+                        "type": "special",
+                        "value": {"kind": "project_roots", "subpath": ".git"},
+                    },
+                    "access": "read",
+                },
+                {
+                    "path": {"type": "special", "value": {"kind": "tmpdir"}},
+                    "access": "write",
+                },
+            ],
+        },
+        "network": "restricted",
+    }
+
+    contract = permission_contract(
+        {
+            "permissions": managed,
+            "runtimeWorkspaceRoots": [str(extra)],
+            "approvalPolicy": "on-request",
+        },
+        str(cwd),
+    )
+
+    assert contract["mode"] == "workspaceWrite"
+    assert contract["network_access"] is False
+    assert contract["writable_roots"] == [str(cwd), str(extra), str(tmpdir)]
+    assert contract["sdk"]["filesystem"]["denyWrite"] == [
+        str(cwd / ".git"),
+        str(extra / ".git"),
+    ]
+    assert contract["sdk"]["network"]["strictAllowlist"] is True
+
+    external = permission_contract(
+        {
+            "permissionProfile": {"type": "external", "network": "restricted"},
+            "approvalPolicy": "never",
+        },
+        str(cwd),
+    )
+    assert external["mode"] == "externalSandbox"
+    assert external["network_access"] is False
+    assert external["sdk"]["filesystem"] == {"skipFileSystemIsolation": True}
+
+    disabled = permission_contract(
+        {"permissions": {"type": "disabled"}, "approvalPolicy": "never"},
+        str(cwd),
+    )
+    assert disabled["mode"] == "dangerFullAccess"
+    assert disabled["network_access"] is True
+    assert disabled["sdk"] == {"enabled": False}
+
+    with pytest.raises(ClaudeError, match="unsupported Codex permission profile"):
+        permission_contract(
+            {"permissions": {"type": "future"}, "approvalPolicy": "never"},
+            str(cwd),
+        )

@@ -342,6 +342,9 @@ class Worker:
                 self._terminate_group(signal.SIGKILL)
                 self.process.wait(timeout=2)
 
+    def abort(self) -> None:
+        self._terminate_group(signal.SIGKILL)
+
     def _terminate_group(self, sig: signal.Signals) -> None:
         if self.process.poll() is not None:
             return
@@ -414,6 +417,15 @@ class ClaudeRuntime:
             self._approvals.clear()
         for worker in workers:
             worker.close()
+
+    def abort(self) -> None:
+        with self._lock:
+            workers = {worker for _turn, worker in self._active.values()}
+            self._active.clear()
+            self._approvals.clear()
+            self._turns.clear()
+        for worker in workers:
+            worker.abort()
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and self.store.get(thread_id) is not None

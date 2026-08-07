@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -390,6 +391,43 @@ def test_stop_core_reaps_a_child_that_ignores_stdin() -> None:
         pass
     else:
         raise AssertionError("core process group survived mux shutdown")
+
+
+def test_unexpected_core_eof_forces_the_wrapper_to_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Core:
+        stdout = io.BytesIO()
+        returncode = 0
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+    class Claude:
+        aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    class WrapperExit(RuntimeError):
+        pass
+
+    mux = Mux.__new__(Mux)
+    mux.child = Core()  # type: ignore[assignment]
+    mux.claude = Claude()  # type: ignore[assignment]
+    mux._stopping = False
+    mux._shutdown_reason = "parent-eof"
+    persisted: list[str] = []
+    monkeypatch.setattr(mux, "_persist_transport_trace", lambda: persisted.append("saved"))
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(WrapperExit(code)))
+
+    with pytest.raises(WrapperExit, match="2"):
+        mux._child_loop()
+
+    assert mux._shutdown_reason == "core-eof"
+    assert mux.claude.aborted is True
+    assert persisted == ["saved"]
 
 
 def test_reload_signals_do_not_terminate_the_desktop_transport(
