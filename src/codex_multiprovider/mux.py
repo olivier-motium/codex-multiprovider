@@ -14,7 +14,6 @@ from .capability import verified
 from .catalog import CLAUDE_MODELS, OPENROUTER_MODELS, project_catalog
 from .config import Config
 from .paths import install_root, runtime_root
-from .processes import reap_stale_desktop_processes
 from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
 from .providers import kimi
 from .providers.claude import PROVIDER as CLAUDE_PROVIDER
@@ -49,7 +48,6 @@ class Mux:
         self._desktop_bundle = _desktop_app_bundle(config.real_codex)
         self._desktop_bundle_mtime_ns = _mtime_ns(self._desktop_bundle)
         self.protocol_verified = verified(config.real_codex)
-        reap_stale_desktop_processes(config.real_codex)
         overrides = _provider_overrides(config)
         command = [config.real_codex, *overrides, *argv]
         self.child = subprocess.Popen(

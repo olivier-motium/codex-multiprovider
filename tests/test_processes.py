@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import signal
-import subprocess
-
 import pytest
 
 from codex_multiprovider import processes
 
 
-def test_reaper_targets_only_exact_pid_one_runtime_orphans(
+def test_orphan_detection_is_read_only_and_exact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_codex = "/Applications/ChatGPT.app/Contents/Resources/codex"
@@ -23,29 +20,10 @@ def test_reaper_targets_only_exact_pid_one_runtime_orphans(
 204 1 204 /Applications/Other.app/Contents/Resources/codex app-server
 """
     monkeypatch.setenv("CODEX_MULTIPROVIDER_HOME", "/tmp/state")
-    monkeypatch.setattr(
-        processes.subprocess,
-        "run",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, stdout=table),
-    )
-    signals: list[tuple[str, int, signal.Signals]] = []
-    monkeypatch.setattr(
-        processes.os,
-        "kill",
-        lambda pid, sig: signals.append(("pid", pid, sig))
-        if sig != 0
-        else (_ for _ in ()).throw(ProcessLookupError()),
-    )
-    monkeypatch.setattr(
-        processes.os,
-        "killpg",
-        lambda pgid, sig: signals.append(("pgid", pgid, sig)),
+    stale = processes.stale_desktop_processes(
+        table,
+        real_codex=real_codex,
+        current_pid=-1,
     )
 
-    assert processes.reap_stale_desktop_processes(real_codex) == (200, 201, 202, 203)
-    assert signals == [
-        ("pid", 200, signal.SIGTERM),
-        ("pid", 201, signal.SIGTERM),
-        ("pgid", 202, signal.SIGTERM),
-        ("pgid", 203, signal.SIGTERM),
-    ]
+    assert tuple(row.pid for row in stale) == (200, 201, 202, 203)
