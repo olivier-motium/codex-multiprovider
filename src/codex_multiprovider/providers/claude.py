@@ -176,6 +176,56 @@ class BindingStore:
             return updated
 
 
+class HistoryStore:
+    SCHEMA = 1
+    MAX_TURNS_PER_THREAD = 256
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = ensure_private_directory(root or runtime_root())
+        self.path = self.root / "claude-history.json"
+        self.lock_path = self.root / "claude-history.lock"
+
+    def _locked(self) -> BinaryIO:
+        handle = self.lock_path.open("a+b")
+        os.chmod(self.lock_path, 0o600)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return handle
+
+    def _read(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"schema": self.SCHEMA, "threads": {}}
+        value = read_json(self.path)
+        if value.get("schema") != self.SCHEMA or not isinstance(
+            value.get("threads"), dict
+        ):
+            raise SecurityError("unsupported Claude history schema")
+        return value
+
+    def get(self, thread_id: str) -> list[dict[str, Any]]:
+        with self._locked():
+            turns = self._read()["threads"].get(thread_id, [])
+        if not isinstance(turns, list):
+            return []
+        return json.loads(json.dumps([turn for turn in turns if isinstance(turn, dict)]))
+
+    def append(self, thread_id: str, turn: dict[str, Any]) -> None:
+        turn_id = turn.get("id")
+        if not isinstance(turn_id, str) or not turn_id:
+            raise ClaudeError("Claude completed a turn without a stable id")
+        stored_turn = json.loads(json.dumps(turn))
+        with self._locked():
+            state = self._read()
+            existing = state["threads"].get(thread_id, [])
+            turns = [
+                value
+                for value in (existing if isinstance(existing, list) else [])
+                if isinstance(value, dict) and value.get("id") != turn_id
+            ]
+            turns.append(stored_turn)
+            state["threads"][thread_id] = turns[-self.MAX_TURNS_PER_THREAD :]
+            atomic_json(self.path, state)
+
+
 @dataclass
 class Turn:
     thread_id: str
@@ -325,6 +375,7 @@ class ClaudeRuntime:
         parent: LockedWriter,
         core: LockedWriter,
         store: BindingStore | None = None,
+        history: HistoryStore | None = None,
         route: AIAccountsClaudeRoute | None = None,
     ) -> None:
         if route is None and (claude_cli is None or claude_config_dir is None):
@@ -345,11 +396,11 @@ class ClaudeRuntime:
         self.parent = parent
         self.core = core
         self.store = store or BindingStore()
+        self.history = history or HistoryStore(self.store.root)
         self._lock = threading.RLock()
         self._turns: dict[str, list[Turn]] = {}
         self._active: dict[str, tuple[Turn, Worker]] = {}
         self._approvals: dict[str, PendingApproval] = {}
-        self._core_counter = 0
 
     def supports(self, model: str) -> bool:
         return model in CLAUDE_MODELS and (
@@ -384,14 +435,29 @@ class ClaudeRuntime:
         changed = thread.get("modelProvider") != PROVIDER or thread.get("model") != binding.model
         thread["modelProvider"] = PROVIDER
         thread["model"] = binding.model
+        existing = thread.get("turns")
+        projected = [*(existing if isinstance(existing, list) else [])]
+        seen = {
+            turn.get("id")
+            for turn in projected
+            if isinstance(turn, dict) and isinstance(turn.get("id"), str)
+        }
+        for turn in self.history.get(binding.thread_id):
+            if turn.get("id") not in seen:
+                projected.append(turn)
+                seen.add(turn.get("id"))
         with self._lock:
             turns = [turn for turn in self._turns.get(binding.thread_id, []) if not turn.terminal]
             if turns:
-                existing = thread.get("turns")
-                projected = [turn.object("inProgress") for turn in turns]
-                thread["turns"] = [*(existing if isinstance(existing, list) else []), *projected]
+                for turn in turns:
+                    if turn.turn_id not in seen:
+                        projected.append(turn.object("inProgress"))
+                        seen.add(turn.turn_id)
                 thread["status"] = {"type": "active", "activeFlags": []}
                 changed = True
+        if projected != (existing if isinstance(existing, list) else []):
+            thread["turns"] = projected
+            changed = True
         return changed
 
     def start_turn(self, request_id: object, params: dict[str, Any]) -> dict[str, Any]:
@@ -806,13 +872,14 @@ class ClaudeRuntime:
         for item in turn.text_items.values():
             self._item("item/completed", turn, item)
         turn.terminal = True
+        completed = turn.object("completed")
+        self.history.append(turn.thread_id, completed)
         self._notify(
             "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "idle"}}
         )
         self._notify(
-            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("completed")}
+            "turn/completed", {"threadId": turn.thread_id, "turn": completed}
         )
-        self._inject(turn)
         return self._retire(turn)
 
     def _fail(self, turn: Turn, message: str) -> Worker | None:
@@ -820,6 +887,8 @@ class ClaudeRuntime:
             return None
         turn.terminal = True
         error = {"message": message[:4096], "additionalDetails": None, "codexErrorInfo": "other"}
+        completed = turn.object("failed", error)
+        self.history.append(turn.thread_id, completed)
         self._notify(
             "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "systemError"}}
         )
@@ -833,7 +902,7 @@ class ClaudeRuntime:
             },
         )
         self._notify(
-            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("failed", error)}
+            "turn/completed", {"threadId": turn.thread_id, "turn": completed}
         )
         return self._retire(turn)
 
@@ -841,11 +910,13 @@ class ClaudeRuntime:
         if turn.terminal:
             return None
         turn.terminal = True
+        completed = turn.object("interrupted")
+        self.history.append(turn.thread_id, completed)
         self._notify(
             "thread/status/changed", {"threadId": turn.thread_id, "status": {"type": "idle"}}
         )
         self._notify(
-            "turn/completed", {"threadId": turn.thread_id, "turn": turn.object("interrupted")}
+            "turn/completed", {"threadId": turn.thread_id, "turn": completed}
         )
         return self._retire(turn)
 
@@ -867,33 +938,6 @@ class ClaudeRuntime:
             if not turns:
                 self._turns.pop(turn.thread_id, None)
         return active[1]
-
-    def _inject(self, turn: Turn) -> None:
-        self._core_counter += 1
-        user_content = [
-            {"type": "input_text", "text": item["text"]}
-            for item in turn.input
-            if item.get("type") == "text" and isinstance(item.get("text"), str)
-        ]
-        items = [
-            {
-                "type": "message",
-                "role": "user",
-                "content": user_content,
-            },
-            {
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": turn.final_text}],
-            },
-        ]
-        self.core.send(
-            {
-                "id": f"cmp-core:{self._core_counter}:{turn.turn_id}",
-                "method": "thread/inject_items",
-                "params": {"threadId": turn.thread_id, "items": items},
-            }
-        )
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         self.parent.send({"method": method, "params": params})

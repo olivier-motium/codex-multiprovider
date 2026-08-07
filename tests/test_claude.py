@@ -13,6 +13,7 @@ from codex_multiprovider.providers.claude import (
     BindingStore,
     ClaudeError,
     ClaudeRuntime,
+    HistoryStore,
     normalize_start,
 )
 from codex_multiprovider.providers.claude_policy import permission_contract
@@ -330,13 +331,7 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     worker.on_event({"type": "result", "failed": False, "result": "done"})
 
     assert runtime.store.get("thread-1").session_id == "session-1"  # type: ignore[union-attr]
-    assert core.values[-1]["method"] == "thread/inject_items"
-    injected = core.values[-1]["params"]["items"]
-    assert injected[0]["role"] == "user"
-    assert injected[0]["content"] == [{"type": "input_text", "text": "synthetic prompt"}]
-    assert "id" not in injected[0]
-    assert "phase" not in injected[1]
-    assert injected[1]["content"][0]["text"] == "done"
+    assert core.values == []
     completed = [value for value in parent.values if value.get("method") == "turn/completed"]
     assert completed[-1]["params"]["turn"]["status"] == "completed"
     assert completed[-1]["params"]["turn"]["modelProvider"] == PROVIDER
@@ -346,6 +341,22 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     assert "thread-1" not in runtime._turns
     assert not runtime._approvals
     assert worker.closed is True
+
+    restarted = ClaudeRuntime(
+        claude_cli=runtime.claude_cli,
+        claude_config_dir=runtime.claude_config_dir,
+        worker_script=runtime.worker_script,
+        parent=Capture(),  # type: ignore[arg-type]
+        core=Capture(),  # type: ignore[arg-type]
+        store=BindingStore(tmp_path / "runtime"),
+        history=HistoryStore(tmp_path / "runtime"),
+    )
+    restored = {"id": "thread-1", "status": {"type": "idle"}, "turns": []}
+    assert restarted.project_core_thread(restored) is True
+    assert len(restored["turns"]) == 1
+    assert restored["turns"][0] == completed[-1]["params"]["turn"]
+    assert restored["turns"][0]["items"][0]["type"] == "userMessage"
+    assert restored["turns"][0]["items"][-1]["text"] == "done"
 
 
 def test_network_enabled_turn_exposes_and_projects_native_web_tools(
