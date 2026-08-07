@@ -42,9 +42,11 @@ When orchestration applies and the active Codex surface can create visible tasks
    through another project or a hidden worker. Sol implements that track.
 7. Keep all workers inside the same user request, delivery, and pull request.
    Workers do not create durable outcomes, milestones, reviews, or pull requests.
-8. Follow task progress without a long recursive wait. Until Desktop exposes a
-   safely cancellable long wait, use an immediate task snapshot (`timeoutMs: 0`)
-   or a short bounded read between useful integration work. Never wrap an
+8. Follow task progress without a long recursive wait. The signed app-server
+   has hardcoded 10-second shutdown bounds, so no app-native wait may block for
+   8 seconds or longer. Use an immediate task snapshot (`timeoutMs: 0`) or one
+   bounded sub-8-second wait between useful integration work; yield before
+   polling again. Never wrap an
    app-native wait in a generic tool runner: a yielded runner cell can outlive a
    recycled app-server and leave a stale continuation. Do not continuously poll;
    intervene only for scope drift, a dependency handoff, an approval or blocker,

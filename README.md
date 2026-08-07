@@ -144,11 +144,11 @@ fallback, and is used only when native task creation is unavailable or an
 actual visible creation call fails. Hidden workers, Luna, Terra, and other
 provider routes do not substitute for the native Opus task.
 
-Run `doctor` immediately before dispatch and acceptance. Long recursive
-app-native waits can currently strand a tool continuation when Desktop recycles
-its app-server. Use immediate task snapshots (`timeoutMs: 0`) or short bounded
-reads between useful integration work; do not wrap a long app-native wait in a
-generic tool runner. On shutdown, the mux overwrites a private, payload-free
+Run `doctor` immediately before dispatch and acceptance. The signed app-server
+has hardcoded 10-second shutdown bounds. Never block an app-native wait for 8
+seconds or longer: use immediate task snapshots (`timeoutMs: 0`) or bounded
+sub-8-second reads, yielding between useful polls. Do not wrap an app-native
+wait in a generic tool runner. On shutdown, the mux overwrites a private, payload-free
 64-event RPC envelope trace at
 `~/.codex-multiprovider/diagnostics/desktop-transport-last.json`.
 

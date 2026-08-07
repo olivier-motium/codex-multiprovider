@@ -69,9 +69,11 @@ When orchestration applies:
    identifier, model/effort validation error, or failed creation is a creation
    failure; do not retry through another project or hidden worker. Sol performs
    that track directly.
-8. Follow the app task lifecycle without a long recursive wait. Until Desktop
-   exposes a safely cancellable long wait, use an immediate task snapshot
-   (`timeoutMs: 0`) or a short bounded read between useful integration work.
+8. Follow the app task lifecycle without a long recursive wait. The signed
+   app-server has hardcoded 10-second shutdown bounds, so no app-native wait may
+   block for 8 seconds or longer. Use an immediate task snapshot
+   (`timeoutMs: 0`) or one bounded sub-8-second wait between useful integration
+   work; yield before polling again.
    Never wrap an app-native wait in a generic tool runner: a yielded runner cell
    can outlive a recycled app-server and leave a stale continuation. Do not
    continuously poll, and intervene only for scope drift, a dependency handoff,
