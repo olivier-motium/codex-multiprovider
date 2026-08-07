@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
@@ -26,19 +27,25 @@ def encode_frame(value: dict[str, Any]) -> bytes:
 
 
 class LockedWriter:
-    def __init__(self, stream: BinaryIO) -> None:
+    def __init__(self, stream: BinaryIO, observer: Callable[[bytes], None] | None = None) -> None:
         self._stream = stream
+        self._observer = observer
         self._lock = threading.Lock()
 
     def send(self, value: dict[str, Any]) -> None:
         raw = encode_frame(value)
         with self._lock:
+            if self._observer is not None:
+                self._observer(raw)
             self._stream.write(raw)
             self._stream.flush()
 
     def raw(self, value: bytes) -> None:
         with self._lock:
-            self._stream.write(value if value.endswith(b"\n") else value + b"\n")
+            raw = value if value.endswith(b"\n") else value + b"\n"
+            if self._observer is not None:
+                self._observer(raw)
+            self._stream.write(raw)
             self._stream.flush()
 
 

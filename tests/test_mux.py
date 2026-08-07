@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -338,3 +342,74 @@ def test_bound_claude_turn_fails_cleanly_when_runtime_is_unavailable() -> None:
     )
     assert mux.core.values == []
     assert "Claude is unavailable" in mux.parent.values[-1]["error"]["message"]
+
+
+def test_new_work_fails_closed_after_an_in_place_desktop_update(tmp_path) -> None:
+    mux = _mux()
+    bundle = tmp_path / "ChatGPT.app"
+    bundle.mkdir()
+    mux._desktop_bundle = bundle
+    mux._desktop_bundle_mtime_ns = bundle.stat().st_mtime_ns
+    bundle.touch()
+    os.utime(bundle, ns=(mux._desktop_bundle_mtime_ns + 1, mux._desktop_bundle_mtime_ns + 1))
+
+    mux._parent_frame(
+        encode_frame(
+            {
+                "id": "start",
+                "method": "turn/start",
+                "params": {"threadId": "claude-bound"},
+            }
+        )
+    )
+
+    assert mux.core.values == []
+    assert "updated while this process was running" in mux.parent.values[-1]["error"]["message"]
+    assert mux._shutdown_reason == "desktop-bundle-changed"
+
+
+def test_stop_core_reaps_a_child_that_ignores_stdin() -> None:
+    mux = Mux.__new__(Mux)
+    mux.child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    mux._stop_core()
+
+    assert mux.child.poll() is not None
+    try:
+        os.killpg(mux.child.pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("core process group survived mux shutdown")
+
+
+def test_reload_signals_do_not_terminate_the_desktop_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mux = Mux.__new__(Mux)
+    handlers: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        signal,
+        "signal",
+        lambda signum, handler: handlers.append((signum, handler)),
+    )
+
+    previous = mux._install_signal_handlers()
+
+    assert set(previous) == {signal.SIGTERM, signal.SIGHUP}
+    assert handlers == [
+        (signal.SIGTERM, mux._graceful_exit_on_signal),
+        (signal.SIGHUP, mux._graceful_exit_on_signal),
+    ]
+    with pytest.raises(SystemExit) as exit_info:
+        mux._graceful_exit_on_signal(signal.SIGTERM, None)
+    assert exit_info.value.code == 0

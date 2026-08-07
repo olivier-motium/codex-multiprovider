@@ -241,8 +241,14 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     assert runtime.project_core_thread(projected) is True
     assert projected["status"] == {"type": "active", "activeFlags": []}
     assert projected["turns"][0]["status"] == "inProgress"
+    assert "modelConfirmation" not in projected["turns"][0]
 
     worker.on_event({"type": "init", "model": "claude-fable-5", "sessionId": "session-1"})
+    confirmed = {"id": "thread-1", "status": {"type": "idle"}}
+    assert runtime.project_core_thread(confirmed) is True
+    assert confirmed["turns"][0]["modelProvider"] == PROVIDER
+    assert confirmed["turns"][0]["model"] == "claude-fable-5"
+    assert confirmed["turns"][0]["modelConfirmation"] == "provider-init"
     worker.on_event(
         {
             "type": "permission_request",
@@ -333,6 +339,9 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     assert injected[1]["content"][0]["text"] == "done"
     completed = [value for value in parent.values if value.get("method") == "turn/completed"]
     assert completed[-1]["params"]["turn"]["status"] == "completed"
+    assert completed[-1]["params"]["turn"]["modelProvider"] == PROVIDER
+    assert completed[-1]["params"]["turn"]["model"] == "claude-fable-5"
+    assert completed[-1]["params"]["turn"]["modelConfirmation"] == "provider-init"
     assert "thread-1" not in runtime._active
     assert "thread-1" not in runtime._turns
     assert not runtime._approvals

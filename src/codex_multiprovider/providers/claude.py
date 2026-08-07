@@ -3,13 +3,14 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import signal
 import shutil
+import signal
 import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -17,7 +18,12 @@ from typing import Any, BinaryIO
 from ..catalog import CLAUDE_MODELS
 from ..paths import runtime_root
 from ..protocol import LockedWriter, decode_frame
-from ..security import SecurityError, atomic_json, ensure_private_directory, read_json
+from ..security import (
+    SecurityError,
+    atomic_json,
+    ensure_private_directory,
+    read_json,
+)
 from .claude_policy import ClaudeError, path_within, permission_contract, policy_path
 from .claude_route import AIAccountsClaudeRoute, ClaudeLaunch, ClaudeRouteError
 
@@ -191,12 +197,13 @@ class Turn:
     text_items: dict[str, dict[str, Any]] = field(default_factory=dict)
     final_text: str = ""
     provider_outcome: str | None = None
+    provider_confirmed: bool = False
     terminal: bool = False
     interrupted: bool = False
 
     def object(self, status: str, error: dict[str, Any] | None = None) -> dict[str, Any]:
         completed_ms = int(time.time() * 1000) if status != "inProgress" else None
-        return {
+        value = {
             "id": self.turn_id,
             "items": json.loads(json.dumps(self.items)),
             "itemsView": "full",
@@ -206,6 +213,15 @@ class Turn:
             "completedAt": completed_ms // 1000 if completed_ms else None,
             "durationMs": completed_ms - self.started_ms if completed_ms else None,
         }
+        if self.provider_confirmed:
+            value.update(
+                {
+                    "modelProvider": PROVIDER,
+                    "model": self.model,
+                    "modelConfirmation": "provider-init",
+                }
+            )
+        return value
 
 
 class Worker:
@@ -257,10 +273,8 @@ class Worker:
         self.writer.send(value)
 
     def interrupt(self) -> None:
-        try:
+        with suppress(BrokenPipeError, OSError):
             self.send({"type": "interrupt"})
-        except (BrokenPipeError, OSError):
-            pass
         self._terminate_group(signal.SIGTERM)
 
     def close(self) -> None:
@@ -341,6 +355,14 @@ class ClaudeRuntime:
         return model in CLAUDE_MODELS and (
             self.route is None or self.route.supports(model)
         )
+
+    def close(self) -> None:
+        with self._lock:
+            workers = {worker for _turn, worker in self._active.values()}
+            self._active.clear()
+            self._approvals.clear()
+        for worker in workers:
+            worker.close()
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and self.store.get(thread_id) is not None
@@ -526,6 +548,7 @@ class ClaudeRuntime:
             session_id = event.get("sessionId")
             if model != turn.model or not isinstance(session_id, str):
                 return self._fail(turn, "Claude initialized with an unexpected model or session")
+            turn.provider_confirmed = True
             turn.session_id = session_id
             self.store.set_session(turn.thread_id, session_id)
         elif kind == "text_delta":

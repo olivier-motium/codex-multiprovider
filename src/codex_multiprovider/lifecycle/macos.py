@@ -4,12 +4,14 @@ import importlib.resources
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +19,12 @@ from ..capability import CapabilityError, probe, verified
 from ..catalog import CLAUDE_MODELS
 from ..config import Config
 from ..paths import install_root, runtime_root, state_root
+from ..processes import parse_process_table, stale_desktop_processes
 from ..providers.claude_route import AIAccountsClaudeRoute, ClaudeRouteError
 from ..security import (
     atomic_json,
     atomic_write,
+    canonical_json,
     ensure_private_directory,
     validate_private_file,
 )
@@ -36,10 +40,32 @@ SCHEMA_THREE_SKILL_NAMES = ("luna-orchestrator", "opus-orchestrator")
 ORCHESTRATOR_SKILL_NAME = ORCHESTRATOR_SKILL_NAMES[0]
 LEGACY_LUNA_SKILL_NAME = "luna-worker"
 ORCHESTRATOR_SKILL_FILES = ("SKILL.md", "agents/openai.yaml")
+LEGACY_APP_SERVER_SUPERVISORS = (
+    "com.olivier.codex-kimi-k3-adapter",
+    "com.olivier.codex-kimi-k3-refresh",
+)
 
 
 class LifecycleError(RuntimeError):
     pass
+
+
+def _atomic_write_if_changed(path: Path, data: bytes, *, mode: int) -> bool:
+    """Atomically update an install artifact only when its bytes or mode differ."""
+    try:
+        info = path.lstat()
+        unchanged = (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == mode
+            and path.read_bytes() == data
+        )
+    except OSError:
+        unchanged = False
+    if unchanged:
+        return False
+    atomic_write(path, data, mode=mode)
+    return True
 
 
 def install(*, install_node: bool = True) -> dict[str, Any]:
@@ -91,7 +117,11 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
     package = importlib.resources.files("codex_multiprovider") / "worker"
     for name in ("package.json", "package-lock.json", "claude_worker.mjs"):
         data = (package / name).read_bytes()
-        atomic_write(worker_root / name, data, mode=0o700 if name.endswith(".mjs") else 0o600)
+        _atomic_write_if_changed(
+            worker_root / name,
+            data,
+            mode=0o700 if name.endswith(".mjs") else 0o600,
+        )
     if install_node and claude_worker_required:
         npm = shutil.which("npm")
         if npm is None:
@@ -107,15 +137,23 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         if result.returncode != 0:
             raise LifecycleError("pinned Claude worker dependency installation failed")
     wrapper = root / "codex-multiprovider-codex"
-    atomic_write(wrapper, _launcher_script("codex_multiprovider.mux"), mode=0o700)
+    _atomic_write_if_changed(
+        wrapper,
+        _launcher_script("codex_multiprovider.mux"),
+        mode=0o700,
+    )
     auth_helper = root / "openrouter-auth"
-    atomic_write(
+    _atomic_write_if_changed(
         auth_helper,
         _launcher_script("codex_multiprovider.credential"),
         mode=0o700,
     )
     cli_path = root / "codex-multiprovider"
-    atomic_write(cli_path, _launcher_script("codex_multiprovider.cli"), mode=0o700)
+    _atomic_write_if_changed(
+        cli_path,
+        _launcher_script("codex_multiprovider.cli"),
+        mode=0o700,
+    )
 
     for name in ORCHESTRATOR_SKILL_NAMES:
         installed_skill = ensure_private_directory(root / "skills" / name)
@@ -123,7 +161,11 @@ def install(*, install_node: bool = True) -> dict[str, Any]:
         for relative in ORCHESTRATOR_SKILL_FILES:
             destination = installed_skill / relative
             ensure_private_directory(destination.parent)
-            atomic_write(destination, (source / relative).read_bytes(), mode=0o600)
+            _atomic_write_if_changed(
+                destination,
+                (source / relative).read_bytes(),
+                mode=0o600,
+            )
 
     new_skill_records = tuple(
         (name, skill_link, skill_target)
@@ -232,8 +274,12 @@ def doctor() -> dict[str, Any]:
     wrapper = install_root() / "codex-multiprovider-codex"
     check("wrapper", _launcher_ready(wrapper, "codex_multiprovider.mux"), str(wrapper))
     if real and _is_desktop_codex(real):
+        legacy_ok, legacy_detail = _legacy_app_server_supervisors_ready()
+        check("legacy_app_server_supervisors", legacy_ok, legacy_detail)
         environment_ok, environment_detail = _desktop_environment_ready(wrapper)
         check("desktop_environment", environment_ok, environment_detail)
+        coherence_ok, coherence_detail = _desktop_version_coherence(real)
+        check("desktop_version_coherence", coherence_ok, coherence_detail)
         runtime_ok, runtime_detail = _desktop_runtime_ready(real)
         check("desktop_runtime", runtime_ok, runtime_detail)
     cli_path = install_root() / "codex-multiprovider"
@@ -308,6 +354,43 @@ def _desktop_environment_ready(wrapper: Path) -> tuple[bool, str]:
     return False, "CODEX_CLI_PATH is not the installed wrapper"
 
 
+def _legacy_app_server_supervisors_ready(
+    launch_agents: Path | None = None,
+) -> tuple[bool, str]:
+    directory = launch_agents or Path.home() / "Library" / "LaunchAgents"
+    try:
+        disabled_result = subprocess.run(
+            ["/bin/launchctl", "print-disabled", f"gui/{os.getuid()}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        disabled_text = ""
+    else:
+        disabled_text = disabled_result.stdout if disabled_result.returncode == 0 else ""
+    conflicts: list[str] = []
+    for label in LEGACY_APP_SERVER_SUPERVISORS:
+        configured = (directory / f"{label}.plist").exists()
+        disabled = f'"{label}" => disabled' in disabled_text
+        try:
+            loaded = subprocess.run(
+                ["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            loaded = configured
+        if loaded or (configured and not disabled):
+            conflicts.append(label)
+    if conflicts:
+        return False, "superseded app-server supervisors remain enabled: " + ", ".join(conflicts)
+    return True, "superseded app-server supervisors are retired"
+
+
 def _desktop_runtime_ready(real_codex: Path) -> tuple[bool, str]:
     app_name = next(
         (part for part in real_codex.parts if part in {"ChatGPT.app", "Codex.app"}),
@@ -324,7 +407,7 @@ def _desktop_runtime_ready(real_codex: Path) -> tuple[bool, str]:
     )
     try:
         result = subprocess.run(
-            ["/bin/ps", "-axo", "pid=,ppid=,command="],
+            ["/bin/ps", "-axo", "pid=,ppid=,pgid=,command="],
             check=True,
             capture_output=True,
             text=True,
@@ -337,23 +420,109 @@ def _desktop_runtime_ready(real_codex: Path) -> tuple[bool, str]:
         return True, "desktop is not running; its next launch will load the wrapper"
     if state == "integrated":
         return True, "running desktop app-server is routed through the wrapper"
+    if state == "conflicted":
+        return False, "orphaned multiprovider processes conflict with the active wrapper"
     return False, "running desktop app-server is stale; fully quit and reopen Codex"
 
 
-def _desktop_process_state(processes: str, app_executable: str) -> str:
-    rows: dict[int, tuple[int, str]] = {}
+_PS_ROW = re.compile(
+    r"^\s*(?P<pid>\d+)\s+\d+\s+\d+\s+"
+    r"(?P<started>[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+"
+    r"\d{2}:\d{2}:\d{2}\s+\d{4})\s+(?P<command>.+)$"
+)
+
+
+def _desktop_version_coherence(
+    real_codex: Path,
+    *,
+    processes: str | None = None,
+) -> tuple[bool, str]:
+    """Reject acceptance evidence from an app updated beneath a live process."""
+    app_bundle = next(
+        (
+            Path(*real_codex.parts[: index + 1])
+            for index, part in enumerate(real_codex.parts)
+            if part in {"ChatGPT.app", "Codex.app"}
+        ),
+        None,
+    )
+    if app_bundle is None:
+        return False, "desktop application bundle was not identified"
+    versions = (
+        app_bundle
+        / "Contents"
+        / "Frameworks"
+        / "Codex Framework.framework"
+        / "Versions"
+    )
+    try:
+        disk_versions = sorted(
+            path.name
+            for path in versions.iterdir()
+            if path.name != "Current" and path.is_dir()
+        )
+    except OSError:
+        return False, "desktop framework version on disk could not be read"
+    if len(disk_versions) != 1:
+        return False, "desktop framework update is incomplete or ambiguous"
+    disk_version = disk_versions[0]
+    if processes is None:
+        try:
+            result = subprocess.run(
+                ["/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart=,command="],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=2,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, "could not inspect running desktop framework versions"
+        processes = result.stdout
+    app_executable = str(
+        app_bundle / "Contents" / "MacOS" / app_bundle.stem
+    )
+    roots: list[tuple[int, float]] = []
     for line in processes.splitlines():
-        fields = line.strip().split(maxsplit=2)
-        if len(fields) != 3:
+        match = _PS_ROW.match(line)
+        if match is None or match.group("command") != app_executable:
             continue
         try:
-            pid, parent = int(fields[0]), int(fields[1])
+            started = time.mktime(
+                time.strptime(match.group("started"), "%a %b %d %H:%M:%S %Y")
+            )
         except ValueError:
-            continue
-        rows[pid] = (parent, fields[2])
-    roots = {pid for pid, (_, command) in rows.items() if command == app_executable}
+            return False, "running desktop start time could not be read"
+        roots.append((int(match.group("pid")), started))
     if not roots:
-        return "stopped"
+        return True, f"desktop is stopped; disk framework is {disk_version}"
+    if len(roots) != 1:
+        return False, "multiple desktop application processes are running"
+    try:
+        bundle_mtime = app_bundle.stat().st_mtime
+    except OSError:
+        return False, "desktop bundle timestamp could not be read"
+    if bundle_mtime > roots[0][1] + 1:
+        return False, "desktop bundle changed after the running application started"
+    pattern = re.compile(
+        re.escape(str(versions)) + r"/(?P<version>[^/\s]+)/"
+    )
+    running_versions = {match.group("version") for match in pattern.finditer(processes)}
+    if not running_versions:
+        return False, "running desktop framework version could not be observed"
+    if running_versions != {disk_version}:
+        return False, (
+            "running and on-disk desktop framework versions differ: "
+            + ", ".join(sorted(running_versions))
+            + f" vs {disk_version}"
+        )
+    return True, f"running and on-disk desktop framework are {disk_version}"
+
+
+def _desktop_process_state(processes: str, app_executable: str) -> str:
+    parsed = parse_process_table(processes)
+    rows = {row.pid: (row.ppid, row.command) for row in parsed}
+    roots = {pid for pid, (_, command) in rows.items() if command == app_executable}
     descendants = set(roots)
     changed = True
     while changed:
@@ -362,6 +531,22 @@ def _desktop_process_state(processes: str, app_executable: str) -> str:
             if parent in descendants and pid not in descendants:
                 descendants.add(pid)
                 changed = True
+    app_name = Path(app_executable).name
+    real_codex = f"/Applications/{app_name}.app/Contents/Resources/codex"
+    if stale_desktop_processes(
+        processes,
+        real_codex=real_codex,
+        current_pid=-1,
+    ):
+        return "conflicted"
+    if any(
+        row.ppid == 1
+        and ".codex-multiprovider/runtime/worker/claude_worker.mjs" in row.command
+        for row in parsed
+    ):
+        return "conflicted"
+    if not roots:
+        return "stopped"
     if any(
         "-m codex_multiprovider.mux" in rows[pid][1]
         for pid in descendants
@@ -432,19 +617,21 @@ def _install_receipt_path() -> Path:
 def _write_install_receipt(
     skill_records: tuple[tuple[str, Path, Path], ...],
 ) -> None:
-    atomic_json(
+    payload = {
+        "schema": INSTALL_RECEIPT_SCHEMA,
+        "skills": [
+            {
+                "name": name,
+                "link": str(link.absolute()),
+                "target": str(target.resolve(strict=False)),
+            }
+            for name, link, target in skill_records
+        ],
+    }
+    _atomic_write_if_changed(
         _install_receipt_path(),
-        {
-            "schema": INSTALL_RECEIPT_SCHEMA,
-            "skills": [
-                {
-                    "name": name,
-                    "link": str(link.absolute()),
-                    "target": str(target.resolve(strict=False)),
-                }
-                for name, link, target in skill_records
-            ],
-        },
+        canonical_json(payload) + b"\n",
+        mode=0o600,
     )
 
 
@@ -669,7 +856,13 @@ def acceptance(provider: str) -> dict[str, Any]:
         raise LifecycleError(f"unknown provider: {provider}")
     checks = report["checks"]
     required.update(
-        name for name in ("desktop_environment", "desktop_runtime") if name in checks
+        name
+        for name in (
+            "desktop_environment",
+            "desktop_version_coherence",
+            "desktop_runtime",
+        )
+        if name in checks
     )
     if provider == "kimi":
         helper = install_root() / "openrouter-auth"

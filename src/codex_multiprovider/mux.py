@@ -2,22 +2,26 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from .capability import verified
 from .catalog import CLAUDE_MODELS, OPENROUTER_MODELS, project_catalog
 from .config import Config
 from .paths import install_root, runtime_root
+from .processes import reap_stale_desktop_processes
 from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
 from .providers import kimi
 from .providers.claude import PROVIDER as CLAUDE_PROVIDER
 from .providers.claude import ClaudeError, ClaudeRuntime, normalize_start
 from .providers.claude_route import AIAccountsClaudeRoute, ClaudeRouteError
 from .security import SecurityError
+from .transport_trace import TransportTrace
 
 OPENAI_PROVIDER = "openai"
 VIRTUAL_MODELS = {*OPENROUTER_MODELS, *CLAUDE_MODELS}
@@ -39,7 +43,13 @@ class Mux:
         self.baseline_effort: object = None
         self.virtual_model: str | None = None
         self.virtual_effort: str | None = None
+        self.transport_trace = TransportTrace()
+        self._shutdown_reason = "parent-eof"
+        self._stopping = False
+        self._desktop_bundle = _desktop_app_bundle(config.real_codex)
+        self._desktop_bundle_mtime_ns = _mtime_ns(self._desktop_bundle)
         self.protocol_verified = verified(config.real_codex)
+        reap_stale_desktop_processes(config.real_codex)
         overrides = _provider_overrides(config)
         command = [config.real_codex, *overrides, *argv]
         self.child = subprocess.Popen(
@@ -47,11 +57,15 @@ class Mux:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
+            start_new_session=True,
         )
         if self.child.stdin is None or self.child.stdout is None:
             raise MuxError("real Codex app-server did not expose stdio")
         self.core = LockedWriter(self.child.stdin)
-        self.parent = LockedWriter(sys.stdout.buffer)
+        self.parent = LockedWriter(
+            sys.stdout.buffer,
+            observer=lambda raw: self.transport_trace.record_raw("mux-to-desktop", raw),
+        )
         self.claude = self._claude_runtime()
 
     def _claude_runtime(self) -> ClaudeRuntime | None:
@@ -92,22 +106,89 @@ class Mux:
         )
 
     def run(self) -> int:
-        child_reader = threading.Thread(target=self._child_loop, name="codex-core-reader")
+        child_reader = threading.Thread(
+            target=self._child_loop,
+            name="codex-core-reader",
+            daemon=True,
+        )
+        previous_handlers = self._install_signal_handlers()
         child_reader.start()
         try:
             for raw in sys.stdin.buffer:
                 self._parent_frame(raw)
         except BrokenPipeError:
-            pass
+            self._shutdown_reason = "broken-core-pipe"
         except ProtocolError:
+            self._shutdown_reason = "invalid-parent-frame"
             print("codex-multiprovider: invalid client protocol frame", file=sys.stderr)
         finally:
-            with suppress(OSError):
-                self.child.stdin.close()  # type: ignore[union-attr]
-        child_reader.join()
-        return self.child.wait()
+            self._stopping = True
+            if self.claude is not None:
+                self.claude.close()
+            self._stop_core()
+            child_reader.join(timeout=2)
+            self._restore_signal_handlers(previous_handlers)
+            self._persist_transport_trace()
+        return self.child.returncode if self.child.returncode is not None else 2
+
+    def _install_signal_handlers(self) -> dict[signal.Signals, object]:
+        if threading.current_thread() is not threading.main_thread():
+            return {}
+        previous: dict[signal.Signals, object] = {}
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, self._graceful_exit_on_signal)
+        return previous
+
+    @staticmethod
+    def _restore_signal_handlers(previous: dict[signal.Signals, object]) -> None:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+    def _graceful_exit_on_signal(self, signum: int, _frame: object) -> None:
+        """Let Desktop recycle the mux while still running bounded cleanup."""
+        self._shutdown_reason = f"signal:{signal.Signals(signum).name}"
+        raise SystemExit(0)
+
+    def _persist_transport_trace(self) -> None:
+        trace = getattr(self, "transport_trace", None)
+        if trace is None:
+            return
+        with suppress(OSError, SecurityError, ValueError):
+            trace.persist(
+                self._shutdown_reason,
+                core_returncode=self.child.returncode,
+            )
+
+    def _stop_core(self) -> None:
+        with suppress(OSError):
+            self.child.stdin.close()  # type: ignore[union-attr]
+        if self.child.poll() is not None:
+            return
+        try:
+            self.child.wait(timeout=1)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal_core(signal.SIGTERM)
+        try:
+            self.child.wait(timeout=1)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal_core(signal.SIGKILL)
+        self.child.wait(timeout=2)
+
+    def _signal_core(self, signum: signal.Signals) -> None:
+        if self.child.poll() is not None:
+            return
+        with suppress(ProcessLookupError):
+            os.killpg(self.child.pid, signum)
 
     def _parent_frame(self, raw: bytes) -> None:
+        trace = getattr(self, "transport_trace", None)
+        if trace is not None:
+            trace.record_raw("desktop-to-mux", raw)
         message = decode_frame(raw)
         if self.claude and self.claude.handle_ui_response(message):
             return
@@ -116,6 +197,16 @@ class Mux:
         request_id = message.get("id")
         if not isinstance(method, str) or not isinstance(params, dict):
             self.core.raw(raw)
+            return
+        if method in {"thread/start", "turn/start"} and not self._desktop_bundle_unchanged():
+            self._shutdown_reason = "desktop-bundle-changed"
+            self.parent.send(
+                _rpc_error(
+                    request_id,
+                    "ChatGPT/Codex updated while this process was running. Fully quit and "
+                    "reopen the app before starting more work.",
+                )
+            )
             return
         thread_id = _thread_id(params)
         provider = self._provider(thread_id)
@@ -247,9 +338,15 @@ class Mux:
             for raw in self.child.stdout:
                 self._child_frame(raw)
         except BrokenPipeError:
+            self._shutdown_reason = "broken-parent-pipe"
             return
         except ProtocolError:
+            self._shutdown_reason = "invalid-core-frame"
             print("codex-multiprovider: invalid core protocol frame", file=sys.stderr)
+        else:
+            if not self._stopping and self._shutdown_reason == "parent-eof":
+                self._shutdown_reason = "core-eof"
+            self._persist_transport_trace()
 
     def _child_frame(self, raw: bytes) -> None:
         message = decode_frame(raw)
@@ -400,6 +497,14 @@ class Mux:
             return binding.model if binding else None
         return self.thread_models.get(thread_id)
 
+    def _desktop_bundle_unchanged(self) -> bool:
+        bundle = getattr(self, "_desktop_bundle", None)
+        baseline = getattr(self, "_desktop_bundle_mtime_ns", None)
+        if bundle is None:
+            return True
+        current = _mtime_ns(bundle)
+        return current is not None and current == baseline
+
     def _project_config(self, result: object) -> bool:
         if not isinstance(result, dict) or not isinstance(result.get("config"), dict):
             return False
@@ -490,6 +595,27 @@ def _thread_id(params: dict[str, Any]) -> str | None:
 
 def _rpc_error(request_id: object, message: str) -> dict[str, Any]:
     return {"id": request_id, "error": {"code": -32602, "message": message}}
+
+
+def _desktop_app_bundle(real_codex: str) -> Path | None:
+    path = Path(real_codex)
+    return next(
+        (
+            Path(*path.parts[: index + 1])
+            for index, part in enumerate(path.parts)
+            if part in {"ChatGPT.app", "Codex.app"}
+        ),
+        None,
+    )
+
+
+def _mtime_ns(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def run_mux(argv: list[str]) -> int:
