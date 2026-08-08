@@ -109,9 +109,12 @@ Check: the final response equals ROUTE_OK.
 Stop: immediately after that response.
 ```
 
-Wait through the app task lifecycle and verify the final response. A created
-task, picker row, or network request alone is not success. Run one canary per
-requested route. Delete nothing and do not use a real project as the canary.
+Follow the app task lifecycle and verify the final response. The signed
+app-server has hardcoded 10-second shutdown bounds: use an immediate snapshot
+(`timeoutMs: 0`) or bounded sub-8-second waits, yielding between polls. Never
+make a blocking app-native call of 8 seconds or longer. A created task, picker
+row, or network request alone is not success. Run one canary per requested
+route. Delete nothing and do not use a real project as the canary.
 
 ## 4. Recovery and removal
 

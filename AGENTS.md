@@ -46,6 +46,15 @@ must finish with its observable `doctor` and visible-task checks.
 8. A banked reset is finite and irreversible. Never claim it can be rolled back.
 9. The retired `markov-kernel` / `olivier@markov.bot` Git identity is forbidden. Before committing, verify this checkout uses an intended contributor identity; repository CI rejects the retired name or address anywhere in reachable history.
 
+## App-native wait invariant
+
+The signed Codex app-server has hardcoded 10-second shutdown bounds. No
+app-native wait may block for 8 seconds or longer. Prefer an immediate snapshot
+(`timeoutMs: 0`); otherwise use one bounded wait below 8 seconds, yield, and
+poll again only when useful. A long wait is not more event-driven: it can make
+Desktop recycle the app-server and interrupt every active task. This applies to
+all visible provider tasks, not only Claude.
+
 ## Adviser and reviewer contract
 
 1. Fable means exactly `claude-fable-5` at max effort. Never label a fallback as Fable.

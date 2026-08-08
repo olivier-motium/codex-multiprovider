@@ -27,7 +27,7 @@ See [the architecture](docs/architecture.md), [agent onboarding](skills/codex-mu
 
 This repository is the `0.1.3` alpha release. Provider routing is the primary release surface. Account continuity is included as an opt-in preview; installation never arms or starts it.
 
-Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. Claude's SDK, approval projection, and history-injection contract are structurally validated, but a live Claude-in-Codex inference and OS-sandbox canary has not run. Treat the Claude route as experimental for sensitive work until you have exercised it in your own environment.
+Stock OpenAI passthrough, installation, model discovery, task binding, and fail-closed provider routing have been tested against the signed Codex core. Kimi reached a local loopback tripwire without buying inference. A live app-native `claude-opus-5` XHigh turn completed genuine Claude-native WebSearch work. Treat the route as alpha: require a green `doctor` result and a version-coherent Desktop before using task output as acceptance evidence.
 
 The bundled delivery, Luna, Opus, DeepSeek, Heavy, Entropy, onboarding, and ChatGPT Pro skills are source-distributed under `skills/`. Installation links exactly the Luna, Opus, and DeepSeek orchestrators into Codex, preserving any separately owned global delivery skill. The orchestrators load the delivery skill first and activate only for an explicit orchestration request or multiple already-independent implementation tracks; otherwise Sol works directly. Heavy remains an explicit read-only coordination method, not a model router or a claim of multi-model confidence. Entropy engineers distinct search lanes but never claims statistical independence or substitutes model confidence for evidence. The Pro helper is locally validated, but browser model labels and authenticated state are always re-read live; the artifact is continuity state, never provider proof.
 
@@ -47,9 +47,29 @@ The installer prints the `CODEX_CLI_PATH` value to configure, plus a stable
 installs the Luna, Opus, and DeepSeek orchestrator skills as owned links under the active
 Codex home. It does not alter the signed application bundle or change accounts.
 
-`doctor` validates both the on-disk bridge and the live Desktop process tree. If Codex
-was already open when the wrapper or provider configuration changed, it reports the
-running app-server as stale instead of treating a valid on-disk install as live proof.
+`doctor` validates the on-disk bridge, the live Desktop process tree, and the
+running-versus-on-disk Codex Framework version. It fails closed when Sparkle has
+replaced the application bundle beneath a running process, multiple framework
+versions are visible, or the running version cannot be observed. Fully quit and
+reopen the app at a chosen moment before dispatch or acceptance; evidence collected
+from a version-incoherent process is invalid. The live mux also refuses new thread
+or turn starts if the application bundle changes after it launched, preventing more
+work from entering a stale runtime. If Codex was already open when the
+wrapper or provider configuration changed, `doctor` likewise reports the running
+app-server as stale instead of treating a valid on-disk install as live proof.
+It also fails if the superseded `codex-kimi-k3-adapter` login activator or
+15-minute catalog refresher is still enabled. Those legacy jobs start competing
+app servers and must be retired once this wrapper owns the Desktop route:
+
+```bash
+launchctl disable "gui/$(id -u)/com.olivier.codex-kimi-k3-adapter"
+launchctl disable "gui/$(id -u)/com.olivier.codex-kimi-k3-refresh"
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.olivier.codex-kimi-k3-adapter.plist"
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.olivier.codex-kimi-k3-refresh.plist"
+```
+
+The separate OpenRouter credential broker and compatibility proxy are not app-server
+owners and are left untouched.
 
 To expose that wrapper to Codex Desktop for the current macOS login session, use the exact path printed by `install`, then fully quit and reopen ChatGPT/Codex:
 
@@ -123,6 +143,14 @@ task rather than creating a replacement. Direct Sol implementation is the only
 fallback, and is used only when native task creation is unavailable or an
 actual visible creation call fails. Hidden workers, Luna, Terra, and other
 provider routes do not substitute for the native Opus task.
+
+Run `doctor` immediately before dispatch and acceptance. The signed app-server
+has hardcoded 10-second shutdown bounds. Never block an app-native wait for 8
+seconds or longer: use immediate task snapshots (`timeoutMs: 0`) or bounded
+sub-8-second reads, yielding between useful polls. Do not wrap an app-native
+wait in a generic tool runner. On shutdown, the mux overwrites a private, payload-free
+64-event RPC envelope trace at
+`~/.codex-multiprovider/diagnostics/desktop-transport-last.json`.
 
 ## Native DeepSeek V4 Flash orchestration
 

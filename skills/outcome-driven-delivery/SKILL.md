@@ -11,6 +11,16 @@ One user request is one delivery and one final handoff. When the handoff is a PR
 
 There are no intermediate milestones. The only milestone is the requested result handed to the user: the one PR, working behavior, installed artifact, or completed external action. Commits, components, tests, reviews, plans, refactors, helper work, and agent handbacks are never milestones.
 
+When the execution host explicitly marks the requested outcome as active, a
+component or turn cannot complete it. Continue within the episode until the
+complete user-requested outcome is observed, a material user decision is
+required, or the real world blocks progress. Before final, compare the observed
+result with the complete original request; a commit, check, install, worker
+handback, elapsed turn, or repaired subcomponent is evidence, never completion
+by itself. If the episode must end at a context or runtime boundary first, give
+an explicit continuation handoff naming what remains; never present the partial
+result as completed.
+
 Use the current task as orchestrator when the user asks for orchestration, or when the requested outcome already contains at least two implementation tracks that can run at the same time without waiting for each other's unfinished files. Do not split work to make this condition true. Otherwise, do the work directly without an orchestrator.
 
 When orchestration applies, create visible worker tasks with non-overlapping ownership and keep one orchestrator responsible for scope, dependencies, approvals, and final integration. Every worker feeds the same delivery and PR; a worker never creates another delivery, milestone, review, or PR. Resolve visible-worker and model availability only through the app-native task-creation surface on the destination host; an internal subagent model list is unrelated and never proves a visible worker unavailable. If a requested visible worker is unavailable or its actual creation fails, the orchestrator implements directly instead of substituting hidden workers. The orchestrator uses event-driven waits and intervenes only for scope drift, a dependency handoff, an approval or blocker, or final integration. Do not continuously poll, supervise workers with more agents, or let idle capacity create work. Use hidden subagents only for short read-only research or the single review allowed below, never for durable implementation or as a substitute for a requested visible worker.

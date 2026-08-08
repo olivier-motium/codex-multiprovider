@@ -13,6 +13,7 @@ from codex_multiprovider.providers.claude import (
     BindingStore,
     ClaudeError,
     ClaudeRuntime,
+    HistoryStore,
     normalize_start,
 )
 from codex_multiprovider.providers.claude_policy import permission_contract
@@ -117,8 +118,9 @@ def test_binding_store_persists_only_routing_metadata(tmp_path: Path) -> None:
     cwd = tmp_path / "project"
     cwd.mkdir()
     store = BindingStore(tmp_path / "state")
-    binding = store.bind("thread-1", "claude-fable-5", str(cwd))
+    binding = store.bind("thread-1", "claude-fable-5", str(cwd), "max")
     assert store.get("thread-1") == binding
+    assert binding.effort == "max"
     assert store.set_session("thread-1", "session-1").session_id == "session-1"
     persisted = store.path.read_text(encoding="utf-8")
     assert "prompt" not in persisted
@@ -155,16 +157,18 @@ def test_ai_accounts_route_owns_model_and_resumes_same_native_task(
     )
     runtime.store.bind("thread-1", "claude-opus-5", str(cwd))
 
-    for expected_session in ("session-1", "session-1"):
+    for index, expected_session in enumerate(("session-1", "session-1")):
+        params: dict[str, Any] = {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic"}],
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+        }
+        if index == 0:
+            params["effort"] = "xhigh"
         runtime.start_turn(
             "start",
-            {
-                "threadId": "thread-1",
-                "input": [{"type": "text", "text": "synthetic"}],
-                "effort": "max",
-                "sandbox": "read-only",
-                "approvalPolicy": "never",
-            },
+            params,
         )
         worker = FakeWorker.instances[-1]
         assert worker.configuration["cliPath"] == str(launcher)
@@ -173,6 +177,7 @@ def test_ai_accounts_route_owns_model_and_resumes_same_native_task(
         assert worker.configuration["routeEnvironment"] == {
             "AI_ACCOUNT_ROUTE_MODE": "managed"
         }
+        assert worker.configuration["effort"] == "xhigh"
         worker.on_event(
             {"type": "init", "model": "claude-opus-5", "sessionId": expected_session}
         )
@@ -187,6 +192,7 @@ def test_ai_accounts_route_owns_model_and_resumes_same_native_task(
     assert binding is not None
     assert binding.session_id == "session-1"
     assert binding.route_epoch == 7
+    assert binding.effort == "xhigh"
 
 
 def test_claude_start_normalization_is_provider_bound() -> None:
@@ -194,6 +200,7 @@ def test_claude_start_normalization_is_provider_bound() -> None:
         "collaborationMode": {"settings": {"model": "claude-opus-5", "reasoning_effort": "max"}}
     }
     assert normalize_start(params) == "claude-opus-5"
+    assert params["effort"] == "max"
     assert params["modelProvider"] == PROVIDER
     assert params["historyMode"] == "legacy"
     with pytest.raises(ClaudeError, match="unsupported Claude model"):
@@ -225,12 +232,24 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     assert worker.configuration["model"] == "claude-fable-5"
     assert worker.configuration["effort"] == "max"
     assert worker.configuration["resumeSessionId"] is None
+    assert "WebSearch" not in worker.configuration["tools"]
+    assert "WebFetch" not in worker.configuration["tools"]
     assert worker.configuration["sandbox"]["enabled"] is True
     assert worker.configuration["sandbox"]["filesystem"]["allowWrite"] == [str(cwd)]
     assert parent.values[0]["method"] == "thread/status/changed"
     assert parent.values[1]["method"] == "turn/started"
+    projected = {"id": "thread-1", "status": {"type": "idle"}}
+    assert runtime.project_core_thread(projected) is True
+    assert projected["status"] == {"type": "active", "activeFlags": []}
+    assert projected["turns"][0]["status"] == "inProgress"
+    assert "modelConfirmation" not in projected["turns"][0]
 
     worker.on_event({"type": "init", "model": "claude-fable-5", "sessionId": "session-1"})
+    confirmed = {"id": "thread-1", "status": {"type": "idle"}}
+    assert runtime.project_core_thread(confirmed) is True
+    assert confirmed["turns"][0]["modelProvider"] == PROVIDER
+    assert confirmed["turns"][0]["model"] == "claude-fable-5"
+    assert confirmed["turns"][0]["modelConfirmation"] == "provider-init"
     worker.on_event(
         {
             "type": "permission_request",
@@ -312,19 +331,85 @@ def test_runtime_projects_turn_tools_completion_and_core_history(
     worker.on_event({"type": "result", "failed": False, "result": "done"})
 
     assert runtime.store.get("thread-1").session_id == "session-1"  # type: ignore[union-attr]
-    assert core.values[-1]["method"] == "thread/inject_items"
-    injected = core.values[-1]["params"]["items"]
-    assert injected[0]["role"] == "user"
-    assert injected[0]["content"] == [{"type": "input_text", "text": "synthetic prompt"}]
-    assert "id" not in injected[0]
-    assert "phase" not in injected[1]
-    assert injected[1]["content"][0]["text"] == "done"
+    assert core.values == []
     completed = [value for value in parent.values if value.get("method") == "turn/completed"]
     assert completed[-1]["params"]["turn"]["status"] == "completed"
+    assert completed[-1]["params"]["turn"]["modelProvider"] == PROVIDER
+    assert completed[-1]["params"]["turn"]["model"] == "claude-fable-5"
+    assert completed[-1]["params"]["turn"]["modelConfirmation"] == "provider-init"
     assert "thread-1" not in runtime._active
     assert "thread-1" not in runtime._turns
     assert not runtime._approvals
     assert worker.closed is True
+
+    restarted = ClaudeRuntime(
+        claude_cli=runtime.claude_cli,
+        claude_config_dir=runtime.claude_config_dir,
+        worker_script=runtime.worker_script,
+        parent=Capture(),  # type: ignore[arg-type]
+        core=Capture(),  # type: ignore[arg-type]
+        store=BindingStore(tmp_path / "runtime"),
+        history=HistoryStore(tmp_path / "runtime"),
+    )
+    restored = {"id": "thread-1", "status": {"type": "idle"}, "turns": []}
+    assert restarted.project_core_thread(restored) is True
+    assert len(restored["turns"]) == 1
+    assert restored["turns"][0] == completed[-1]["params"]["turn"]
+    assert restored["turns"][0]["items"][0]["type"] == "userMessage"
+    assert restored["turns"][0]["items"][-1]["text"] == "done"
+
+
+def test_network_enabled_turn_exposes_and_projects_native_web_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, parent, _core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-opus-5", str(cwd), "xhigh")
+    runtime.start_turn(
+        "start",
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "research"}],
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never",
+        },
+    )
+    worker = FakeWorker.instances[-1]
+    assert {"WebSearch", "WebFetch"} <= set(worker.configuration["tools"])
+
+    worker.on_event(
+        {
+            "type": "permission_request",
+            "toolName": "WebSearch",
+            "toolUseID": "search-1",
+            "input": {"query": "synthetic query"},
+        }
+    )
+    assert worker.sent[-1] == {
+        "type": "permission_response",
+        "toolUseID": "search-1",
+        "behavior": "allow",
+    }
+    started = [value for value in parent.values if value.get("method") == "item/started"]
+    assert started[-1]["params"]["item"]["tool"] == "WebSearch"
+    worker.on_event(
+        {
+            "type": "tool_result",
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "search-1",
+                    "is_error": False,
+                    "content": "synthetic result",
+                }
+            ],
+        }
+    )
+    completed = [value for value in parent.values if value.get("method") == "item/completed"]
+    assert completed[-1]["params"]["item"]["status"] == "completed"
 
 
 def test_runtime_rejects_model_identity_drift(
@@ -430,6 +515,7 @@ def test_permission_contract_fails_closed_and_disables_unsandboxed_commands(
         {"sandbox": "read-only", "approvalPolicy": "on-request"}, str(cwd)
     )
     assert read_only["mode"] == "readOnly"
+    assert read_only["network_access"] is False
     assert read_only["sdk"]["failIfUnavailable"] is True
     assert read_only["sdk"]["allowUnsandboxedCommands"] is False
     assert read_only["sdk"]["filesystem"]["allowWrite"] == []
@@ -456,6 +542,7 @@ def test_permission_contract_translates_builtin_permission_profiles(
     )
 
     assert contract["mode"] == mode
+    assert contract["network_access"] is (mode == "dangerFullAccess")
     with pytest.raises(ClaudeError, match="no translatable"):
         permission_contract(
             {"permissions": "custom-profile", "approvalPolicy": "on-request"},
@@ -483,3 +570,89 @@ def test_permission_contract_accepts_null_runtime_workspace_roots(
     )
 
     assert contract["writable_roots"] == [str(cwd)]
+
+
+def test_permission_contract_translates_canonical_permission_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmpdir))
+    managed = {
+        "type": "managed",
+        "file_system": {
+            "type": "restricted",
+            "entries": [
+                {
+                    "path": {"type": "special", "value": {"kind": "root"}},
+                    "access": "read",
+                },
+                {
+                    "path": {
+                        "type": "special",
+                        "value": {"kind": "project_roots", "subpath": None},
+                    },
+                    "access": "write",
+                },
+                {
+                    "path": {
+                        "type": "special",
+                        "value": {"kind": "project_roots", "subpath": ".git"},
+                    },
+                    "access": "read",
+                },
+                {
+                    "path": {"type": "special", "value": {"kind": "tmpdir"}},
+                    "access": "write",
+                },
+            ],
+        },
+        "network": "restricted",
+    }
+
+    contract = permission_contract(
+        {
+            "permissions": managed,
+            "runtimeWorkspaceRoots": [str(extra)],
+            "approvalPolicy": "on-request",
+        },
+        str(cwd),
+    )
+
+    assert contract["mode"] == "workspaceWrite"
+    assert contract["network_access"] is False
+    assert contract["writable_roots"] == [str(cwd), str(extra), str(tmpdir)]
+    assert contract["sdk"]["filesystem"]["denyWrite"] == [
+        str(cwd / ".git"),
+        str(extra / ".git"),
+    ]
+    assert contract["sdk"]["network"]["strictAllowlist"] is True
+
+    external = permission_contract(
+        {
+            "permissionProfile": {"type": "external", "network": "restricted"},
+            "approvalPolicy": "never",
+        },
+        str(cwd),
+    )
+    assert external["mode"] == "externalSandbox"
+    assert external["network_access"] is False
+    assert external["sdk"]["filesystem"] == {"skipFileSystemIsolation": True}
+
+    disabled = permission_contract(
+        {"permissions": {"type": "disabled"}, "approvalPolicy": "never"},
+        str(cwd),
+    )
+    assert disabled["mode"] == "dangerFullAccess"
+    assert disabled["network_access"] is True
+    assert disabled["sdk"] == {"enabled": False}
+
+    with pytest.raises(ClaudeError, match="unsupported Codex permission profile"):
+        permission_contract(
+            {"permissions": {"type": "future"}, "approvalPolicy": "never"},
+            str(cwd),
+        )

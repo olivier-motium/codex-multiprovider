@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -164,18 +165,134 @@ def test_install_never_arms_account_continuity(
 def test_desktop_process_state_distinguishes_stale_and_integrated_runtime() -> None:
     executable = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
     stale = """\
-625 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
-1477 625 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+625 1 625 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+1477 625 625 /Applications/ChatGPT.app/Contents/Resources/codex app-server
 """
     integrated = """\
-625 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
-1477 625 /venv/bin/python -m codex_multiprovider.mux app-server
-1480 1477 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+625 1 625 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+1477 625 625 /venv/bin/python -m codex_multiprovider.mux app-server
+1480 1477 1480 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+"""
+    conflicted = integrated + """\
+1900 1 1900 /Applications/ChatGPT.app/Contents/Resources/codex app-server
+"""
+    leaked_worker = integrated + """\
+1901 1 1901 /opt/node /Users/person/.codex-multiprovider/runtime/worker/claude_worker.mjs
+"""
+    leaked_chronicle = """\
+1902 1 625 /Applications/ChatGPT.app/Contents/Resources/codex_chronicle
 """
 
     assert macos._desktop_process_state("", executable) == "stopped"
     assert macos._desktop_process_state(stale, executable) == "stale"
     assert macos._desktop_process_state(integrated, executable) == "integrated"
+    assert macos._desktop_process_state(conflicted, executable) == "conflicted"
+    assert macos._desktop_process_state(leaked_worker, executable) == "conflicted"
+    assert macos._desktop_process_state(leaked_chronicle, executable) == "conflicted"
+
+
+def test_desktop_version_coherence_rejects_an_in_place_app_update(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "ChatGPT.app"
+    real = app / "Contents" / "Resources" / "codex"
+    version = (
+        app
+        / "Contents"
+        / "Frameworks"
+        / "Codex Framework.framework"
+        / "Versions"
+        / "151.0.7922.76"
+    )
+    version.mkdir(parents=True)
+    real.parent.mkdir(parents=True)
+    real.write_text("synthetic", encoding="utf-8")
+    executable = app / "Contents" / "MacOS" / "ChatGPT"
+    started_text = "Fri Aug  7 11:27:00 2026"
+    started = time.mktime(time.strptime(started_text, "%a %b %d %H:%M:%S %Y"))
+    processes = (
+        f"625 1 625 {started_text} {executable}\n"
+        f"626 625 625 {started_text} "
+        f"{version}/Helpers/Codex (Renderer)\n"
+    )
+    os.utime(app, (started - 10, started - 10))
+
+    assert macos._desktop_version_coherence(real, processes=processes) == (
+        True,
+        "running and on-disk desktop framework are 151.0.7922.76",
+    )
+
+    os.utime(app, (started + 60, started + 60))
+    ok, detail = macos._desktop_version_coherence(real, processes=processes)
+    assert ok is False
+    assert detail == "desktop bundle changed after the running application started"
+
+
+def test_desktop_version_coherence_rejects_a_running_version_mismatch(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "ChatGPT.app"
+    real = app / "Contents" / "Resources" / "codex"
+    versions = (
+        app
+        / "Contents"
+        / "Frameworks"
+        / "Codex Framework.framework"
+        / "Versions"
+    )
+    (versions / "151.0.7922.76").mkdir(parents=True)
+    real.parent.mkdir(parents=True)
+    real.write_text("synthetic", encoding="utf-8")
+    executable = app / "Contents" / "MacOS" / "ChatGPT"
+    started_text = "Fri Aug  7 11:27:00 2026"
+    started = time.mktime(time.strptime(started_text, "%a %b %d %H:%M:%S %Y"))
+    os.utime(app, (started - 10, started - 10))
+    processes = (
+        f"625 1 625 {started_text} {executable}\n"
+        f"626 625 625 {started_text} "
+        f"{versions}/151.0.7922.71/Helpers/Codex (Renderer)\n"
+    )
+
+    ok, detail = macos._desktop_version_coherence(real, processes=processes)
+
+    assert ok is False
+    assert detail.endswith("151.0.7922.71 vs 151.0.7922.76")
+
+
+def test_legacy_app_server_supervisors_must_be_disabled_and_unloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch_agents = tmp_path / "LaunchAgents"
+    launch_agents.mkdir()
+    for label in macos.LEGACY_APP_SERVER_SUPERVISORS:
+        (launch_agents / f"{label}.plist").write_text("synthetic", encoding="utf-8")
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[1] == "print-disabled":
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(command, 113, stdout="", stderr="")
+
+    monkeypatch.setattr(macos.subprocess, "run", run)
+    ok, detail = macos._legacy_app_server_supervisors_ready(launch_agents)
+    assert ok is False
+    assert "remain enabled" in detail
+
+    disabled = "\n".join(
+        f'\"{label}\" => disabled' for label in macos.LEGACY_APP_SERVER_SUPERVISORS
+    )
+
+    def disabled_run(
+        command: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if command[1] == "print-disabled":
+            return subprocess.CompletedProcess(command, 0, stdout=disabled, stderr="")
+        return subprocess.CompletedProcess(command, 113, stdout="", stderr="")
+
+    monkeypatch.setattr(macos.subprocess, "run", disabled_run)
+    assert macos._legacy_app_server_supervisors_ready(launch_agents) == (
+        True,
+        "superseded app-server supervisors are retired",
+    )
 
 
 def test_install_replaces_the_owned_legacy_luna_worker_skill(
@@ -330,10 +447,27 @@ def test_orchestrator_install_is_idempotent(
     _prepare_install(tmp_path, monkeypatch)
 
     first = macos.install(install_node=False)
+    watched_paths = [
+        Path(first["codex_cli_path"]),
+        Path(first["cli_path"]),
+        install_root() / "openrouter-auth",
+        install_root() / "install-receipt.json",
+    ]
+    watched_paths.extend(
+        install_root() / "skills" / name / relative
+        for name in macos.ORCHESTRATOR_SKILL_NAMES
+        for relative in macos.ORCHESTRATOR_SKILL_FILES
+    )
+    before = {
+        path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in watched_paths
+    }
     second = macos.install(install_node=False)
 
     assert second["cli_path"] == first["cli_path"]
     assert second["orchestrator_skill_path"] == first["orchestrator_skill_path"]
+    assert {
+        path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in watched_paths
+    } == before
     for name in macos.ORCHESTRATOR_SKILL_NAMES:
         skill_link = Path(second["orchestrator_skill_paths"][name])
         assert skill_link.is_symlink()

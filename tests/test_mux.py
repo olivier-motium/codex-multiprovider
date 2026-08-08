@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
+import os
+import signal
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -28,6 +33,7 @@ class Capture:
 class ProjectingClaude:
     def __init__(self) -> None:
         self.projected: list[str] = []
+        self.bound: list[tuple[str, str, str, str | None]] = []
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and thread_id.startswith("claude-")
@@ -38,8 +44,10 @@ class ProjectingClaude:
     def supports(self, model: str) -> bool:
         return model in CLAUDE_MODELS
 
-    def bind_core_thread(self, _thread: dict[str, Any], _model: str, _cwd: str) -> None:
-        return None
+    def bind_core_thread(
+        self, thread: dict[str, Any], model: str, cwd: str, effort: str | None = None
+    ) -> None:
+        self.bound.append((thread["id"], model, cwd, effort))
 
     def project_core_thread(self, thread: dict[str, Any]) -> bool:
         self.projected.append(thread["id"])
@@ -258,6 +266,27 @@ def test_thread_start_projection_failure_rolls_back_provider_ownership() -> None
     assert "claude-new" not in mux.thread_providers
 
 
+def test_claude_thread_start_binds_selected_effort() -> None:
+    mux = _mux()
+    start = {
+        "id": "start",
+        "method": "thread/start",
+        "params": {
+            "model": "claude-opus-5",
+            "cwd": "/tmp",
+            "collaborationMode": {
+                "settings": {"model": "claude-opus-5", "reasoning_effort": "xhigh"}
+            },
+        },
+    }
+
+    mux._parent_frame(encode_frame(start))
+    assert mux.core.values[-1]["params"]["effort"] == "xhigh"
+    mux._child_message({"id": "start", "result": {"thread": {"id": "claude-new"}}})
+
+    assert mux.claude.bound == [("claude-new", "claude-opus-5", "/tmp", "xhigh")]
+
+
 def test_virtual_config_is_runtime_only_and_preserves_stock_config() -> None:
     mux = _mux()
     message = {
@@ -314,3 +343,111 @@ def test_bound_claude_turn_fails_cleanly_when_runtime_is_unavailable() -> None:
     )
     assert mux.core.values == []
     assert "Claude is unavailable" in mux.parent.values[-1]["error"]["message"]
+
+
+def test_new_work_fails_closed_after_an_in_place_desktop_update(tmp_path) -> None:
+    mux = _mux()
+    bundle = tmp_path / "ChatGPT.app"
+    bundle.mkdir()
+    mux._desktop_bundle = bundle
+    mux._desktop_bundle_mtime_ns = bundle.stat().st_mtime_ns
+    bundle.touch()
+    os.utime(bundle, ns=(mux._desktop_bundle_mtime_ns + 1, mux._desktop_bundle_mtime_ns + 1))
+
+    mux._parent_frame(
+        encode_frame(
+            {
+                "id": "start",
+                "method": "turn/start",
+                "params": {"threadId": "claude-bound"},
+            }
+        )
+    )
+
+    assert mux.core.values == []
+    assert "updated while this process was running" in mux.parent.values[-1]["error"]["message"]
+    assert mux._shutdown_reason == "desktop-bundle-changed"
+
+
+def test_stop_core_reaps_a_child_that_ignores_stdin() -> None:
+    mux = Mux.__new__(Mux)
+    mux.child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    mux._stop_core()
+
+    assert mux.child.poll() is not None
+    try:
+        os.killpg(mux.child.pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("core process group survived mux shutdown")
+
+
+def test_unexpected_core_eof_forces_the_wrapper_to_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Core:
+        stdout = io.BytesIO()
+        returncode = 0
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+    class Claude:
+        aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    class WrapperExit(RuntimeError):
+        pass
+
+    mux = Mux.__new__(Mux)
+    mux.child = Core()  # type: ignore[assignment]
+    mux.claude = Claude()  # type: ignore[assignment]
+    mux._stopping = False
+    mux._shutdown_reason = "parent-eof"
+    persisted: list[str] = []
+    monkeypatch.setattr(mux, "_persist_transport_trace", lambda: persisted.append("saved"))
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(WrapperExit(code)))
+
+    with pytest.raises(WrapperExit, match="2"):
+        mux._child_loop()
+
+    assert mux._shutdown_reason == "core-eof"
+    assert mux.claude.aborted is True
+    assert persisted == ["saved"]
+
+
+def test_reload_signals_do_not_terminate_the_desktop_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mux = Mux.__new__(Mux)
+    handlers: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        signal,
+        "signal",
+        lambda signum, handler: handlers.append((signum, handler)),
+    )
+
+    previous = mux._install_signal_handlers()
+
+    assert set(previous) == {signal.SIGTERM, signal.SIGHUP}
+    assert handlers == [
+        (signal.SIGTERM, mux._graceful_exit_on_signal),
+        (signal.SIGHUP, mux._graceful_exit_on_signal),
+    ]
+    with pytest.raises(SystemExit) as exit_info:
+        mux._graceful_exit_on_signal(signal.SIGTERM, None)
+    assert exit_info.value.code == 0

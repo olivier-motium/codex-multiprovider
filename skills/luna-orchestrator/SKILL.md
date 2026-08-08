@@ -18,15 +18,40 @@ condition. Otherwise, Sol implements directly.
 
 When orchestration applies and the active Codex surface can create visible tasks:
 
-1. Create one visible task per non-overlapping track using `gpt-5.6-luna` at
+1. Run the installed `codex-multiprovider doctor` and require
+   `desktop_version_coherence` and `desktop_runtime` to be green before dispatch
+   or acceptance. If the application updated beneath the running process, stop
+   and require a clean full quit and relaunch at a chosen moment.
+2. Resolve the destination from the app-native project list. Repository work
+   uses the saved project whose root is that repository; never route it through
+   an unrelated project just to obtain a host. Use projectless creation only
+   for genuinely projectless work.
+3. Use `local` only for explicitly shared, read-only, or non-overlapping work
+   in the current checkout. Otherwise use an app-managed worktree from the
+   saved project and the requested or verified ref. Do not pass
+   `startingState: working-tree` unless the user explicitly asked to carry that
+   exact dirty state; a dirty primary is never an implicit starting point.
+4. Create one visible task per non-overlapping track using `gpt-5.6-luna` at
    `max` reasoning effort.
-2. Give each task an exact outcome, workspace or worktree, owned files or
+5. Give each task an exact outcome, workspace or worktree, owned files or
    subsystem, relevant constraints, one direct check, and a stop line.
-3. Keep all workers inside the same user request, delivery, and pull request.
+6. Treat a returned `clientThreadId` as pending worktree setup, never as a
+   created worker. Wait for a real `threadId` before assigning ownership or
+   claiming dispatch. A setup error, unresolved client identifier, or
+   model/effort validation error is a failed visible creation; do not retry
+   through another project or a hidden worker. Sol implements that track.
+7. Keep all workers inside the same user request, delivery, and pull request.
    Workers do not create durable outcomes, milestones, reviews, or pull requests.
-4. Use event-driven task waits. Intervene only for scope drift, a dependency
-   handoff, an approval or blocker, or final integration.
-5. After terminal handback, Sol inspects the exact diff and direct check, resolves
+8. Follow task progress without a long recursive wait. The signed app-server
+   has hardcoded 10-second shutdown bounds, so no app-native wait may block for
+   8 seconds or longer. Use an immediate task snapshot (`timeoutMs: 0`) or one
+   bounded sub-8-second wait between useful integration work; yield before
+   polling again. Never wrap an
+   app-native wait in a generic tool runner: a yielded runner cell can outlive a
+   recycled app-server and leave a stale continuation. Do not continuously poll;
+   intervene only for scope drift, a dependency handoff, an approval or blocker,
+   or final integration.
+9. After terminal handback, Sol inspects the exact diff and direct check, resolves
    integration conflicts, and owns the final result.
 
 Resolve Luna availability only from the app-native visible `create_thread`
