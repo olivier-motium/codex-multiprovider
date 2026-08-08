@@ -34,6 +34,7 @@ class ProjectingClaude:
     def __init__(self) -> None:
         self.projected: list[str] = []
         self.bound: list[tuple[str, str, str, str | None]] = []
+        self.steered: list[dict[str, Any]] = []
 
     def is_thread(self, thread_id: object) -> bool:
         return isinstance(thread_id, str) and thread_id.startswith("claude-")
@@ -48,6 +49,10 @@ class ProjectingClaude:
         self, thread: dict[str, Any], model: str, cwd: str, effort: str | None = None
     ) -> None:
         self.bound.append((thread["id"], model, cwd, effort))
+
+    def steer(self, request_id: object, params: dict[str, Any]) -> dict[str, Any]:
+        self.steered.append(params)
+        return {"id": request_id, "result": {"turnId": params["expectedTurnId"]}}
 
     def project_core_thread(self, thread: dict[str, Any]) -> bool:
         self.projected.append(thread["id"])
@@ -285,6 +290,25 @@ def test_claude_thread_start_binds_selected_effort() -> None:
     mux._child_message({"id": "start", "result": {"thread": {"id": "claude-new"}}})
 
     assert mux.claude.bound == [("claude-new", "claude-opus-5", "/tmp", "xhigh")]
+
+
+def test_claude_steer_is_answered_locally_instead_of_by_the_signed_core() -> None:
+    mux = _mux()
+    steer = {
+        "id": "steer",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "claude-bound",
+            "expectedTurnId": "turn-1",
+            "input": [{"type": "text", "text": "also check the tests"}],
+        },
+    }
+
+    mux._parent_frame(encode_frame(steer))
+
+    assert mux.core.values == []
+    assert mux.claude.steered == [steer["params"]]
+    assert mux.parent.values[-1] == {"id": "steer", "result": {"turnId": "turn-1"}}
 
 
 def test_virtual_config_is_runtime_only_and_preserves_stock_config() -> None:

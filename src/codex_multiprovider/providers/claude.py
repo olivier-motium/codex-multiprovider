@@ -34,6 +34,7 @@ WEB_TOOLS = {"WebFetch", "WebSearch"}
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
 COMMAND_TOOLS = {"Bash"}
 ENABLED_TOOLS = sorted(READ_ONLY_TOOLS | WEB_TOOLS | WRITE_TOOLS | COMMAND_TOOLS)
+INTERRUPT_GRACE = 60.0
 
 
 @dataclass(frozen=True)
@@ -323,9 +324,12 @@ class Worker:
         self.writer.send(value)
 
     def interrupt(self) -> None:
+        """Pause the provider turn without killing the session it lives in."""
         with suppress(BrokenPipeError, OSError):
             self.send({"type": "interrupt"})
-        self._terminate_group(signal.SIGTERM)
+        wedged = threading.Timer(INTERRUPT_GRACE, self._terminate_group, (signal.SIGTERM,))
+        wedged.daemon = True
+        wedged.start()
 
     def close(self) -> None:
         if self.process.poll() is not None:
@@ -583,6 +587,33 @@ class ClaudeRuntime:
         if active is not None:
             active[1].interrupt()
         return {"id": request_id, "result": {}}
+
+    def steer(self, request_id: object, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = params.get("threadId")
+        input_value = params.get("input")
+        if not isinstance(input_value, list) or not input_value:
+            raise ClaudeError("input must not be empty")
+        with self._lock:
+            active = self._active.get(thread_id) if isinstance(thread_id, str) else None
+            if active is None:
+                raise ClaudeError("no active turn to steer")
+            turn, worker = active
+            expected = params.get("expectedTurnId")
+            if isinstance(expected, str) and expected != turn.turn_id:
+                raise ClaudeError(
+                    f"expected active turn id `{expected}` but found `{turn.turn_id}`"
+                )
+            item = {
+                "type": "userMessage",
+                "id": _stable_id(turn.thread_id, turn.turn_id, f"steer:{len(turn.items)}"),
+                "content": json.loads(json.dumps(input_value)),
+                "clientId": params.get("clientUserMessageId"),
+            }
+            turn.items.append(item)
+        worker.send({"type": "steer", "input": item["content"]})
+        self._item("item/started", turn, item)
+        self._item("item/completed", turn, item)
+        return {"id": request_id, "result": {"turnId": turn.turn_id}}
 
     def handle_ui_response(self, message: dict[str, Any]) -> bool:
         request_id = message.get("id")

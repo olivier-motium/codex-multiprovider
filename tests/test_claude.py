@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -465,6 +467,89 @@ def test_user_interrupt_completes_as_interrupted_not_provider_failure(
     assert completed[-1]["params"]["turn"]["status"] == "interrupted"
     assert not [value for value in parent.values if value.get("method") == "error"]
     assert worker.closed is True
+
+
+def test_steer_injects_user_input_into_the_active_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeWorker.instances.clear()
+    monkeypatch.setattr(claude, "Worker", FakeWorker)
+    runtime, parent, _core = _runtime(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    runtime.store.bind("thread-1", "claude-fable-5", str(cwd))
+    with pytest.raises(ClaudeError, match="no active turn to steer"):
+        runtime.steer("steer", {"threadId": "thread-1", "input": [{"type": "text", "text": "x"}]})
+    started = runtime.start_turn(
+        "start",
+        {
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": "synthetic"}],
+            "sandbox": "read-only",
+            "approvalPolicy": "on-request",
+        },
+    )
+    turn_id = started["result"]["turn"]["id"]
+    worker = FakeWorker.instances[-1]
+    with pytest.raises(ClaudeError, match=f"expected active turn id `other` but found `{turn_id}`"):
+        runtime.steer(
+            "steer",
+            {
+                "threadId": "thread-1",
+                "expectedTurnId": "other",
+                "input": [{"type": "text", "text": "wrong turn"}],
+            },
+        )
+
+    response = runtime.steer(
+        "steer",
+        {
+            "threadId": "thread-1",
+            "expectedTurnId": turn_id,
+            "clientUserMessageId": "client-2",
+            "input": [{"type": "text", "text": "also check the tests"}],
+        },
+    )
+
+    assert response == {"id": "steer", "result": {"turnId": turn_id}}
+    assert worker.sent[-1] == {
+        "type": "steer",
+        "input": [{"type": "text", "text": "also check the tests"}],
+    }
+    steered = [
+        value
+        for value in parent.values
+        if value.get("method") == "item/completed"
+        and value["params"]["item"]["clientId"] == "client-2"
+    ]
+    assert steered[-1]["params"]["item"]["type"] == "userMessage"
+    worker.on_event({"type": "result", "failed": False, "result": "done"})
+    completed = [value for value in parent.values if value.get("method") == "turn/completed"]
+    assert [
+        item["clientId"]
+        for item in completed[-1]["params"]["turn"]["items"]
+        if item["type"] == "userMessage"
+    ] == [None, "client-2"]
+
+
+def test_interrupt_pauses_the_worker_without_killing_its_session(tmp_path: Path) -> None:
+    script = tmp_path / "echo_worker.py"
+    script.write_text(
+        "import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    events: list[dict[str, Any]] = []
+    worker = claude.Worker(sys.executable, script, {"type": "configuration"}, events.append)
+    try:
+        worker.interrupt()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and {"type": "interrupt"} not in events:
+            time.sleep(0.01)
+        assert {"type": "interrupt"} in events
+        assert worker.process.poll() is None
+    finally:
+        worker.close()
+    assert worker.process.poll() == 0
 
 
 def test_worker_close_runs_outside_runtime_event_lock(

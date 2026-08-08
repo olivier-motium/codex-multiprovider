@@ -2,6 +2,10 @@
 
 All notable changes are documented here. The project follows Semantic Versioning after its first public release.
 
+## Unreleased
+
+- Steer a live Claude turn from the desktop composer and pause one without killing its Claude session.
+
 ## 0.1.3 - 2026-08-05
 
 - Route every native Claude task through the exact-model AI Accounts launcher while preserving Codex task lifecycle, approvals, sandboxing, and same-session continuation.
