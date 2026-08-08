@@ -13,7 +13,7 @@ from typing import Any
 from .capability import verified
 from .catalog import CLAUDE_MODELS, OPENROUTER_MODELS, project_catalog
 from .config import Config
-from .paths import install_root, runtime_root
+from .paths import runtime_root
 from .protocol import LockedWriter, ProtocolError, RequestLedger, decode_frame
 from .providers import kimi
 from .providers.claude import PROVIDER as CLAUDE_PROVIDER
@@ -96,12 +96,16 @@ class Mux:
             return None
 
     def _kimi_ready(self) -> bool:
-        helper = install_root() / "openrouter-auth"
-        return bool(
-            self.config.openrouter_api_key
-            and helper.is_file()
-            and os.access(helper, os.X_OK)
+        # OpenRouter models are servable when the ai-accounts managed block
+        # owns the provider in the config the signed core reads.
+        config_path = (
+            Path(os.environ.get("CODEX_HOME", "") or Path.home() / ".codex").expanduser()
+            / "config.toml"
         )
+        try:
+            return "[model_providers.openrouter]" in config_path.read_text(encoding="utf-8")
+        except OSError:
+            return False
 
     def run(self) -> int:
         child_reader = threading.Thread(
@@ -591,7 +595,8 @@ class Mux:
             return _rpc_error(request_id, str(error))
 
 def _provider_overrides(config: Config) -> list[str]:
-    return kimi.codex_overrides(config.openrouter_base_url, str(install_root() / "openrouter-auth"))
+    del config
+    return kimi.codex_overrides()
 
 
 def _thread_id(params: dict[str, Any]) -> str | None:
