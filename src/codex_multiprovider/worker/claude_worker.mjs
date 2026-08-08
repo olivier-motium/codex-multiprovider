@@ -31,6 +31,8 @@ const DISCOVERY_ROUTE_ENVIRONMENT = new Set([
   "AI_ACCOUNT_ROUTE_CLAUDE_VERSION",
 ]);
 const decisions = new Map();
+const promptQueue = [];
+let promptWaiter = null;
 let activeQuery = null;
 let configuration = null;
 
@@ -77,13 +79,26 @@ async function promptBlocks(input) {
   return values;
 }
 
-async function* userPrompt(input) {
-  yield {
+function enqueuePrompt(content) {
+  const message = {
     type: "user",
-    message: { role: "user", content: input },
+    message: { role: "user", content },
     parent_tool_use_id: null,
     origin: { kind: "human" },
   };
+  if (promptWaiter) {
+    const resolve = promptWaiter;
+    promptWaiter = null;
+    resolve(message);
+  } else promptQueue.push(message);
+}
+
+// Streaming input keeps the turn open for mid-turn steering messages instead of
+// closing the prompt after the first user message.
+async function* userPrompt() {
+  for (;;) {
+    yield promptQueue.shift() ?? (await new Promise((resolve) => (promptWaiter = resolve)));
+  }
 }
 
 function canUseTool(toolName, input, options = {}) {
@@ -209,6 +224,7 @@ function project(message, state) {
       result: bounded(message.result ?? ""),
       providerError: bounded(message.error ?? state.providerError ?? "", 4096),
     });
+    activeQuery?.close();
   }
 }
 
@@ -269,8 +285,9 @@ async function run() {
     includeGitInstructions: false,
     attribution: { commit: "", pr: "", sessionUrl: false },
   };
+  enqueuePrompt(await promptBlocks(configuration.input));
   activeQuery = sdk.query({
-    prompt: userPrompt(await promptBlocks(configuration.input)),
+    prompt: userPrompt(),
     options: {
       pathToClaudeCodeExecutable: executable,
       ...(configuration.launcherOwnsModel ? {} : { model: configuration.model }),
@@ -319,7 +336,16 @@ reader.on("line", (line) => {
     return;
   }
   if (message.type === "permission_response") settle(message);
-  else if (message.type === "interrupt") {
+  else if (message.type === "steer") {
+    promptBlocks(message.input)
+      .then(enqueuePrompt)
+      .catch((error) =>
+        emit({
+          type: "worker_error",
+          message: bounded(error instanceof Error ? error.message : error, 4096),
+        }),
+      );
+  } else if (message.type === "interrupt") {
     for (const resolve of decisions.values()) resolve({ behavior: "deny", message: "turn interrupted" });
     decisions.clear();
     activeQuery?.interrupt().catch(() => {});

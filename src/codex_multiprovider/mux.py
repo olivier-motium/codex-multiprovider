@@ -227,6 +227,11 @@ class Mux:
                     self._local(lambda: self.claude.interrupt(request_id, params), request_id)
                 )
                 return
+            if method == "turn/steer":
+                self.parent.send(
+                    self._local(lambda: self.claude.steer(request_id, params), request_id)
+                )
+                return
             if method in {"thread/fork", "spawnAgent", "agent/spawn"}:
                 self.parent.send(
                     _rpc_error(
