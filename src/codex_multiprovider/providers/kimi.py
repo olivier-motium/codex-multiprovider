@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import subprocess
@@ -58,28 +57,12 @@ class OpenRouterRuntime:
         return credential
 
 
-def codex_overrides(base_url: str, auth_helper: str) -> list[str]:
+def codex_overrides() -> list[str]:
+    # The openrouter provider is no longer overridden here: the ai-accounts
+    # managed block in the shared Codex config owns it (owned loopback port,
+    # Keychain-backed key injected proxy-side). Only the fail-closed decoy for
+    # Claude models remains an override — those turns never reach a provider.
     return [
-        "-c",
-        'model_providers.openrouter.name="OpenRouter"',
-        "-c",
-        f"model_providers.openrouter.base_url={json.dumps(base_url)}",
-        "-c",
-        'model_providers.openrouter.wire_api="responses"',
-        "-c",
-        "model_providers.openrouter.supports_websockets=false",
-        "-c",
-        "model_providers.openrouter.request_max_retries=1",
-        "-c",
-        "model_providers.openrouter.stream_max_retries=1",
-        "-c",
-        f"model_providers.openrouter.auth.command={json.dumps(auth_helper)}",
-        "-c",
-        'model_providers.openrouter.auth.args=["get"]',
-        "-c",
-        "model_providers.openrouter.auth.refresh_interval_ms=3600000",
-        "-c",
-        "model_providers.openrouter.auth.timeout_ms=150000",
         "-c",
         'model_providers.claude-code-local.name="Claude Code (local)"',
         "-c",

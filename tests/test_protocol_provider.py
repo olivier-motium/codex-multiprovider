@@ -126,10 +126,10 @@ def test_deepseek_normalizes_start_and_bound_turn() -> None:
 def test_openrouter_credential_and_core_auth_configuration_are_separate() -> None:
     runtime = OpenRouterRuntime("https://openrouter.ai/api/v1", "/usr/bin/printf synthetic-secret")
     assert runtime.credential() == "synthetic-secret"
-    overrides = codex_overrides("https://openrouter.ai/api/v1", "/synthetic/openrouter-auth")
+    overrides = codex_overrides()
     assert "synthetic-secret" not in json.dumps(overrides)
-    assert 'model_providers.openrouter.auth.command="/synthetic/openrouter-auth"' in overrides
-    assert 'model_providers.openrouter.auth.args=["get"]' in overrides
+    # The managed ai-accounts block owns the openrouter provider on disk; the
+    # mux must not override it, and only the Claude fail-closed decoy remains.
+    assert not any("model_providers.openrouter" in value for value in overrides)
     assert not any("env_key" in value for value in overrides)
-    assert 'model_providers.openrouter.wire_api="responses"' in overrides
     assert 'model_providers.claude-code-local.wire_api="responses"' in overrides
